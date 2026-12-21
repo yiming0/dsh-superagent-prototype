@@ -8,7 +8,7 @@ import type { ConfigForm, ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-
 import type { Api, ApiResponse, RouteParams } from '../../src/app/api.ts'
 import { SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInPart, builtInParts, composePrompt, composeSkill, defaultPrompts,
   environmentSection, policySection, promptParts } from '../../src/app/prompts.ts'
-import type { DroppedReply, HistoryView, Problem, PromptsView, SetupView, SourceStatusRow, SourceView, StateView, ThreadPageView,
+import type { ConversationApproval, ConversationMessage, DroppedReply, HistoryView, Problem, PromptsView, SetupView, SourceStatusRow, SourceView, StateView, ThreadPageView,
   ThreadRow, TicketPageView,
   TicketRow, TicketStage,
   TriggerRow } from '../../src/client/api.ts'
@@ -19,6 +19,7 @@ import { feishuChannel } from '../../src/sources/feishu-trigger.ts'
 import { githubChannel } from '../../src/sources/github-trigger.ts'
 import { feishuKind } from '../../src/sources/feishu.ts'
 import { githubKind } from '../../src/sources/github.ts'
+import { localsessionKind } from '../../src/sources/localsession.ts'
 import type { Health } from '../../src/sources/host.ts'
 import type { SourceKind } from '../../src/sources/kind.ts'
 import { testDeployment } from './deployment.ts'
@@ -108,12 +109,25 @@ export interface PanelServer {
   opened: string[]
   dropped: DroppedReply[]
   failing: Extract<Problem, { kind: 'outgoing' }>['outgoing'][]
+  /** When set, the fake settings view carries a localsession Source with these conversations and operator token file path. */
+  localsession?: { conversations: string[]; operatorTokenFile?: string; busUrl?: string; tokenFile?: string; enabled?: boolean }
+  /** Conversation tab data and optional failures the fake routes return. */
+  conversation: {
+    messages: Record<string, ConversationMessage[]>
+    approvals: ConversationApproval[]
+    messagesError?: Failure
+    sendError?: Failure
+    approvalsError?: Failure
+    decideError?: Failure
+  }
 }
+/** A host refusal body recorded by the fake server, with an optional error code for the panel to word locally. */
+export interface Failure { status: number; error: string; code?: string }
 export let server: PanelServer
 
 function resolved() {
   const accounts = server.setup.accounts
-  return accounts ? testDeployment({ repository: accounts.repository, github: { cli: '/bin/false', login: accounts.agent, noreply: '' },
+  return accounts ? testDeployment({ repository: accounts.repository ?? '', github: { cli: '/bin/false', login: accounts.agent ?? '', noreply: '' },
     ...accounts.feishu ? { feishu: { cli: '/bin/false', ...accounts.feishu } } : { feishu: undefined } }) : undefined
 }
 /** Default source health: paused during setup; Feishu defaults to `socket closed` unless overridden or paused by setup. */
@@ -157,6 +171,16 @@ function sourceStatuses(): SourceStatusRow[] {
       dropped: server.dropped.filter(item => item.channel.source === kind.kind && item.dropped.at >= dayAgo()) }
   })
 }
+function localSessionSettings(): SourceView[] {
+  const local = server.localsession
+  if (!local) return []
+  const config = { busUrl: local.busUrl ?? 'http://127.0.0.1:4412', tokenFile: local.tokenFile ?? '/srv/dsh-superagent/agent.token',
+    operatorTokenFile: local.operatorTokenFile ?? '', conversations: local.conversations.map(id => ({ id, listen: 'all' as const })),
+    initialCursor: 'latest', pollSeconds: 30, failuresBeforeError: 3, approvalMode: 'off' }
+  return [{ id: 'localsession', kind: 'localsession', title: localsessionKind.title, description: localsessionKind.description, installed: true,
+    value: { enabled: local.enabled ?? true, config }, revision: server.revisions['source:localsession'] ?? 0, restarts: [],
+    fields: localsessionKind.fields, facts: {}, labels: {} }]
+}
 const stateView = (): StateView => ({
   setup: server.setup, load: { running: server.setup.problem ? 0 : 2, queued: 0, maxWorkers: server.settings.executor.maxWorkers },
   masterId: 'master', paused: server.settings.paused,
@@ -168,7 +192,7 @@ const settingsView = (): ApiResponse<'GET settings'> => ({
   blocks: { policy: { value: server.settings.policy, revision: server.revisions.policy ?? 0 },
     eval: { value: server.settings.eval, revision: server.revisions.eval ?? 0 },
     executor: { value: server.settings.executor, revision: server.revisions.executor ?? 0 } },
-  sources: sourceSettings(),
+  sources: [...sourceSettings(), ...localSessionSettings()],
   environment: { root: '/srv/dsh-superagent/work', variables: [
     { owner: 'executor', enabled: true, variables: [{ key: 'DSH_SUPERAGENT_DIR', description: { zh: '工单的执行目录',
       en: 'The ticket directory' } },
@@ -248,9 +272,10 @@ function initial(): PanelServer {
   const defaults = { revision: 0, previousRevision: null, savedAt: '', source: 'defaults' }
   return {
     health: {}, down: false, pending: 0, opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [],
+    conversation: { messages: {}, approvals: [] },
     setup: { machine: MACHINE, problem: null, feishuProblem: null,
       accounts: { repository: 'acme/widgets', agent: 'agent-bot', feishu: { appId: 'cli_bot', brand: 'feishu', botId: 'ou_bot',
-        name: 'Widgets Bot' } } },
+        name: 'Widgets Bot' }, provider: { kind: 'github', repository: 'acme/widgets', agent: 'agent-bot' } } },
     settings, revisions: { policy: 3, eval: 1, executor: 0 },
     prompts: { masterId: 'master', sections: TEAM_SECTIONS, skillName: SKILL_NAME.source, builtin: ['feishu', 'github'],
       skillPrefix: SKILL_PREFIX, revision: 0, current: { ...defaults, config: defaultPrompts() },
@@ -277,8 +302,9 @@ function initial(): PanelServer {
 }
 
 /** A refusal response carrying the host's HTTP status code and JSON error body. Returned by route handlers when a request is rejected. */
-class Refusal { constructor(readonly status: 400 | 404 | 409 | 500, readonly body: Record<string, unknown>) {} }
+class Refusal { constructor(readonly status: number, readonly body: Record<string, unknown>) {} }
 const refuse = (status: Refusal['status'], error: string, more: Record<string, unknown> = {}) => new Refusal(status, { error, ...more })
+const failed = (failure: Failure) => refuse(failure.status, failure.error, failure.code ? { code: failure.code } : {})
 type Query<K extends keyof Api> = Api[K] extends { query?: infer Q } ? keyof NonNullable<Q> & string : never
 type Body<K extends keyof Api> = Api[K] extends { body: infer B } ? B : undefined
 interface Request<K extends keyof Api> { params: RouteParams<K>; query: Partial<Record<Query<K>, string>>; body: Body<K> }
@@ -345,7 +371,8 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   } },
   'PUT settings/:block': { body: true, answer: ({ params: { block }, body }) => {
     const source = block.startsWith('source:') ? KINDS.find(kind => `source:${kind.kind}` === block) : undefined
-    if (!['policy', 'eval', 'executor'].includes(block) && !source) return block.startsWith('source:') ? refuse(404, 'Source not found')
+    const local = block === 'source:localsession' && server.localsession ? localsessionKind : undefined
+    if (!['policy', 'eval', 'executor'].includes(block) && !source && !local) return block.startsWith('source:') ? refuse(404, 'Source not found')
       : refuse(400, 'Invalid settings: block')
     if (body.revision !== (server.revisions[block] ?? 0)) return refuse(409, 'Settings changed. Reload before saving.')
     let restarting = false
@@ -362,6 +389,11 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
       }
       restarting = (config.cli ?? '') !== (server.settings.sources[source.kind]?.config.cli ?? '')
       server.settings = { ...server.settings, sources: { ...server.settings.sources, [source.kind]: { enabled, config } } }
+    } else if (local) {
+      const { enabled, config: value } = SourceSave.parse(body.value)
+      const config = local.schema.parse(value) as { conversations: { id: string }[]; operatorTokenFile: string; busUrl: string; tokenFile: string }
+      server.localsession = { ...server.localsession!, enabled, busUrl: config.busUrl, tokenFile: config.tokenFile,
+        operatorTokenFile: config.operatorTokenFile, conversations: config.conversations.map(item => item.id) }
     }
     server.revisions[block] = (server.revisions[block] ?? 0) + 1
     return { restarting, revision: server.revisions[block] }
@@ -396,6 +428,48 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     return { parts: { orchestrator: promptParts(body, 'orchestrator', environment, policy), worker: promptParts(body, 'worker', environment) },
       skills: Object.fromEntries(skills),
       orchestrator: composePrompt(body, 'orchestrator'), worker: composePrompt(body, 'worker'), scope: '' }
+  } },
+  'GET localsession/messages': { query: ['conversation', 'after_seq', 'limit'], answer: ({ query }) => {
+    if (server.conversation.messagesError) return failed(server.conversation.messagesError)
+    const id = query.conversation ?? ''
+    if (!server.localsession?.conversations.includes(id)) return refuse(404, `Conversation is not configured: ${id}`)
+    const all = [...(server.conversation.messages[id] ?? [])].sort((a, b) => a.seq - b.seq)
+    const limit = Number(query.limit ?? 100)
+    if (query.after_seq !== undefined) {
+      const after = Number(query.after_seq)
+      const items = all.filter(message => message.seq > after).slice(0, limit)
+      return { items, next_seq: items.at(-1)?.seq ?? after, head_seq: all.at(-1)?.seq ?? 0 }
+    }
+    const items = all.slice(-limit)
+    return { items, next_seq: items.at(-1)?.seq ?? 0, head_seq: all.at(-1)?.seq ?? 0 }
+  } },
+  'POST localsession/messages': { body: true, answer: ({ body }) => {
+    if (!server.localsession?.operatorTokenFile) return refuse(400, 'Operator token file is not configured', { code: 'operator_token_unset' })
+    if (server.conversation.sendError) return failed(server.conversation.sendError)
+    const id = body.conversation
+    if (!server.localsession.conversations.includes(id)) return refuse(404, `Conversation is not configured: ${id}`)
+    const list = server.conversation.messages[id] ??= []
+    const seq = list.reduce((max, message) => Math.max(max, message.seq), 0) + 1
+    const message: ConversationMessage = { id: `cmd-${seq}`, conversation: id, thread: `cmd-${seq}`, seq, from: { type: 'human', id: 'alice' },
+      kind: 'command', payload: { text: body.text }, correlation_id: null, created_at: '2026-12-21T15:00:00.000Z' }
+    list.push(message)
+    return message
+  } },
+  'GET localsession/approvals': { answer: () => {
+    if (!server.localsession?.operatorTokenFile) return refuse(400, 'Operator token file is not configured', { code: 'operator_token_unset' })
+    if (server.conversation.approvalsError) return failed(server.conversation.approvalsError)
+    return { items: server.conversation.approvals.filter(approval => approval.status === 'pending') }
+  } },
+  'POST localsession/approvals/:id/decide': { body: true, answer: ({ params, body }) => {
+    if (!server.localsession?.operatorTokenFile) return refuse(400, 'Operator token file is not configured', { code: 'operator_token_unset' })
+    if (server.conversation.decideError) return failed(server.conversation.decideError)
+    const found = server.conversation.approvals.find(approval => approval.id === params.id)
+    if (!found) return refuse(404, 'Approval not found', { code: 'approval_not_found' })
+    if (found.status !== 'pending') return refuse(409, 'Approval is no longer pending', { code: 'approval_not_pending' })
+    const decided: ConversationApproval = { ...found, status: body.decision, decision_note: body.note ?? null, decided_by: 'alice',
+      decided_at: '2026-12-21T15:05:00.000Z', updated_at: '2026-12-21T15:05:00.000Z', version: (found.version ?? 1) + 1 }
+    server.conversation.approvals = server.conversation.approvals.map(approval => approval.id === params.id ? decided : approval)
+    return decided
   } },
 }
 

@@ -15,7 +15,8 @@ export interface UserFailure { code: UserErrorCode; values: Record<string, strin
  */
 export class ApiError extends Error {
   constructor(message: string, readonly status: number,
-    readonly details: { issues?: { path: string; message: string }[]; setup?: SetupProblem; user?: UserFailure; unreachable?: boolean } = {}) {
+    readonly details: { issues?: { path: string; message: string }[]; setup?: SetupProblem; user?: UserFailure; unreachable?: boolean;
+      reason?: string } = {}) {
     super(message)
   }
   get issues() { return this.details.issues ?? [] }
@@ -51,8 +52,10 @@ async function api<T>(messages: ApiMessages, path: string, method: string, body?
     const message = failure.setup ? messages.setup(failure.setup) : user ? messages.user(user)
       : typeof failure.error === 'string' ? failure.error : !text && status === 404 ? messages.notRunning
       : status >= 500 ? messages.serverError(status) : messages.requestFailed(status)
+    // A non-user refusal code from a host route (such as the Conversation proxy) lets the panel word it locally.
+    const reason = !user && typeof failure.code === 'string' ? failure.code : undefined
     throw new ApiError(message, status, { issues, ...failure.setup ? { setup: failure.setup } : {}, ...user ? { user } : {},
-      ...text ? {} : { unreachable: true } })
+      ...reason ? { reason } : {}, ...text ? {} : { unreachable: true } })
   }
   return value as T
 }
@@ -138,3 +141,5 @@ export type PromptsView = ApiResponse<'GET prompts'>
 export type PromptConfig = PromptsView['defaults']
 export type ThreadFacts = TicketRow['threads'][number]
 export type Actor = TriggerRow['actor']
+export type ConversationMessage = ApiResponse<'GET localsession/messages'>['items'][number]
+export type ConversationApproval = ApiResponse<'GET localsession/approvals'>['items'][number]

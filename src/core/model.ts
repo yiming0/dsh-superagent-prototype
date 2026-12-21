@@ -214,6 +214,12 @@ export type AssignmentState = 'pending' | 'running' | 'ended'
  * ready (`ready`), a person must act to unblock or recover it (`blocked` or `failed`), or nothing is left to do (`dropped`).
  */
 export type ReportState = 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed' | 'dropped'
+/**
+ * A localgit delivery the host verified before it recorded a `ready` report: the ticket branch `agent/<execution.name>`,
+ * the full lower-case commit SHA at its head, and optionally the configured base branch and base commit it started from.
+ * Only host-verified deliveries are persisted on a report; GitHub reports never carry one.
+ */
+export interface DeliveryReport { branch: string; commit: string; base_branch?: string; base_commit?: string }
 /** Binding between a ticket and one executor instance. */
 export interface Assignment {
   id: string
@@ -222,7 +228,7 @@ export interface Assignment {
   startedAt?: string
   endedAt?: string
   endedReason?: string
-  report?: { state: ReportState; summary: string; at: string }
+  report?: { state: ReportState; summary: string; at: string; delivery?: DeliveryReport }
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
   deliveredAt?: string
   /**

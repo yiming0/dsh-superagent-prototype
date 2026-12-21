@@ -1,9 +1,11 @@
 /** Probes repository and account CLIs, configures the worker execution environment and command shims, and tracks setup readiness. */
 import type { Context } from '@deepseek-ai/cordis'
 import { UserError } from '../core/index.ts'
-import { SETUP_FIELDS, resolveDeployment, resolveFeishuBot, workerProbe, type Deployment, type Machine } from '../deployment.ts'
+import { SETUP_FIELDS, localGitProbe, resolveDeployment, resolveFeishuBot, workerProbe, type Deployment, type Machine } from '../deployment.ts'
 import { agentVariables, applyEnvironment, verifyEnvironment, withoutDirectory, workerBin, writeEnvironment } from '../infra/environment.ts'
+import { resolveLocalGit } from '../localgit.ts'
 import type { Settings, SettingsBlock } from '../policy.ts'
+import type { GithubDeployment, LocalGitDeployment } from '../repository.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
 
 export interface SetupHost {
@@ -60,6 +62,8 @@ export class Setup {
   /** Verify account CLIs for a modified source block before saving, ignoring setup errors belonging to other blocks. */
   async checkAccounts(block: SettingsBlock, settings: Settings): Promise<void> {
     const { machine } = this.host
+    // The GitHub account fields have no meaning under localgit: never probe the GitHub CLI for them.
+    if (block === 'source:github' && machine.repositoryProvider.kind !== 'github') return
     const check = block === 'source:feishu' ? resolveFeishuBot(machine, settings.sources.feishu?.config, this.probe())
       : resolveDeployment(machine, settings.sources.github?.config, this.probe())
     await check.catch((error: unknown) => { if (!(error instanceof SetupError) || error.place === block.slice(7)) throw error })
@@ -76,17 +80,22 @@ export class Setup {
   private async resolve(settings: Settings): Promise<Deployment> {
     const { context, machine, lifetime } = this.host
     const probe = this.probe()
-    const deployment = await resolveDeployment(machine, settings.sources.github?.config, probe)
+    const provider = machine.repositoryProvider
+    const deployment: GithubDeployment | LocalGitDeployment = provider.kind === 'github'
+      ? await resolveDeployment(machine, settings.sources.github?.config, probe)
+      // The localgit validation probe runs git with ambient GIT_* variables removed so a host started inside git cannot misdirect it.
+      : await resolveLocalGit(machine, provider, { run: argv => localGitProbe(context.subprocess, machine.stateDir, machine.stateDir, lifetime)(argv) })
     const feishu = await resolveFeishuBot(machine, settings.sources.feishu?.config, probe).catch((error: unknown) => {
       if (!(error instanceof SetupError)) throw error
       this.feishuProblem = error.problem
       context.logger.warn('dsh-superagent leaves Feishu out: %s', error.message)
       return undefined
     })
-    const resolved = { ...deployment, ...(feishu ? { feishu } : {}) }
+    const resolved: Deployment = feishu ? { ...deployment, feishu } : deployment
     const machineProblem = (error: unknown): never => {
       if (error instanceof SetupError) throw error
-      throw new SetupError('environmentFailed', { output: error instanceof Error ? error.message : String(error) })
+      throw new SetupError(deployment.kind === 'localgit' ? 'localGitEnvironmentFailed' : 'environmentFailed',
+        { output: error instanceof Error ? error.message : String(error) })
     }
     await writeEnvironment(resolved, settings.executor.blockedCommands).catch(machineProblem)
     this.restoreEnvironment = applyEnvironment(this.variables, machine.stateDir, this.path)

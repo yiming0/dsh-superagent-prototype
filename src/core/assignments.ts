@@ -2,7 +2,7 @@
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
 import { latestAssignment, liveTicket, runningAssignment } from './model.ts'
-import type { ReportState, Ticket } from './model.ts'
+import type { DeliveryReport, ReportState, Ticket } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
 import { automatic, type Tickets } from './tickets.ts'
@@ -17,8 +17,13 @@ export interface WorkerReport {
   askedBy?: string
   /** The person's question this report answers, which the worker thereby takes up; authorizes the main Session to send an answer reply. */
   answers?: string
+  /**
+   * The localgit delivery the host verified for this report. Only a `ready` report keeps it: progress/blocked/etc. reports
+   * carrying one do not record a verified delivery, and GitHub reports never carry it.
+   */
+  delivery?: DeliveryReport
 }
-const RECOVERY_NOTE = 'The host restarted during this ticket. Inspect the current worktree, git history and GitHub state before continuing. Do not repeat an already completed external operation. Finish the original assignment and report its status.'
+const RECOVERY_NOTE = 'The host restarted during this ticket. Inspect the current worktree, branch and git state before continuing. Do not repeat an already completed external operation. Finish the original assignment and report its status.'
 
 /**
  * Assignments records what the Executor and its workers report about the Assignments that run tickets: one started, Inputs
@@ -119,7 +124,13 @@ export class Assignments extends EnginePart {
     else delete ticket.attention
     // A replaced or cleared attention question withdraws any pending unsent reply for the previous question from the outbox.
     if (previous && previous.id !== attention?.id) this.replies.withdrawAttention(previous.id)
-    assignment.report = { state: report.state, summary: report.summary, at }
+    // Only a host-verified ready report persists a delivery; other report states never record one as verified.
+    const delivery: DeliveryReport | undefined = report.state === 'ready' && report.delivery ? {
+      branch: report.delivery.branch, commit: report.delivery.commit.toLowerCase(),
+      ...(report.delivery.base_branch !== undefined ? { base_branch: report.delivery.base_branch } : {}),
+      ...(report.delivery.base_commit !== undefined ? { base_commit: report.delivery.base_commit.toLowerCase() } : {}),
+    } : undefined
+    assignment.report = { state: report.state, summary: report.summary, at, ...(delivery ? { delivery } : {}) }
     ticket.updatedAt = at
     if (report.answers && !ticket.answers?.includes(report.answers)) ticket.answers = [...ticket.answers ?? [], report.answers]
     if (report.answers) this.takeUp(ticketId, report.answers)

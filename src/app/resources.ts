@@ -1,6 +1,6 @@
 /** Serves paginated context resources to orchestrator_read so large bodies stay out of model prompts until requested. */
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { UserError, key, latestReport, reached, runningAssignment, threadKey, type Ticket, type Trigger } from '../core/index.ts'
+import { UserError, key, latestReport, reached, runningAssignment, threadKey, type DeliveryReport, type Ticket, type Trigger } from '../core/index.ts'
 import { batchOf, inputMessage, triggerMessage, workerSessionId } from '../executor/dsh.ts'
 import { readGithub } from '../sources/github-read.ts'
 import { feishuReferences, feishuRead } from '../sources/feishu-read.ts'
@@ -11,6 +11,8 @@ import { ASSIGNMENTS, INPUTS, assignmentLine, decisionCard, decisionDetails, inp
 import { threadTitle } from './views/records.ts'
 import { transcriptEntry } from './context.ts'
 import { builtInParts, defaultPrompts } from './prompts.ts'
+import { deliveryView } from './notices.ts'
+import { capabilitiesOf, type ProviderCapabilities } from '../repository.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Commands } from '../infra/commands.ts'
 import type { PromptVersion, Prompts } from './prompts.ts'
@@ -53,13 +55,18 @@ export const RESOURCES: readonly { name: string; holds: string; executor?: true 
   { name: 'feishu/<trigger-id>/…', holds: 'a Feishu original, as the dsh-superagent-feishu skill describes', executor: true },
   { name: 'github/…', holds: 'a GitHub original, as the dsh-superagent-github skill describes', executor: true },
 ]
-export const resourceGrammar = (executor: boolean): string => RESOURCES.filter(resource => !executor || resource.executor)
+/** The resources a provider exposes through `orchestrator_read`: localgit omits the `github/...` originals. */
+export const resourcesFor = (capabilities: ProviderCapabilities): readonly typeof RESOURCES[number][] =>
+  RESOURCES.filter(resource => capabilities.githubResources || !resource.name.startsWith('github/'))
+export const resourceGrammar = (executor: boolean, capabilities: ProviderCapabilities = capabilitiesOf('github')): string => resourcesFor(capabilities).filter(resource => !executor || resource.executor)
   .map(resource => `${resource.name}: ${resource.holds}`).join('; ')
 
 export interface ResourceHost {
   readonly store: Pick<Store, 'get' | 'settings' | 'triggers' | 'tickets' | 'threads' | 'read' | 'decisions' | 'replyStatus'>
   readonly pages: TextCache
-  readonly prompts: Pick<Prompts, 'current' | 'version' | 'history' | 'skills' | 'defaultChanged'>
+  readonly prompts: Pick<Prompts, 'current' | 'version' | 'history' | 'skills' | 'defaultChanged' | 'profile'>
+  /** What the active repository provider exposes; localgit hides GitHub originals and GitHub prompt defaults. */
+  readonly capabilities: ProviderCapabilities
   readonly commands: Commands
   readonly masterId: string
   readonly context: Context
@@ -111,6 +118,19 @@ async function sourcePage(read: Read, source: string, fetch: () => Promise<unkno
 const THREAD_DECISIONS = 5
 const triggerLine = (trigger: Trigger) => ({ trigger_id: trigger.id, actor: trigger.actor.id, human: trigger.human, at: trigger.at,
   preview: preview(trigger.text), chars: trigger.text.length, read: `trigger/${trigger.id}` })
+/**
+ * The last verified localgit delivery a ticket recorded, with the assignment whose report carries it. Only a ready report
+ * whose host verification passed persists a delivery, so its presence means the delivery was verified. This is historical:
+ * a later assignment may have reported progress/blocked/dropped after the ticket resumed, which the ticket-level fields
+ * and `delivery_assignment_id` make explicit. `ticket/<id>/result` never mixes it with another report's state or summary.
+ */
+const latestDelivery = (ticket: Ticket): { assignmentId: string; delivery: DeliveryReport } | undefined => {
+  for (let index = ticket.assignments.length - 1; index >= 0; index--) {
+    const assignment = ticket.assignments[index]!
+    if (assignment.report?.delivery) return { assignmentId: assignment.id, delivery: assignment.report.delivery }
+  }
+  return undefined
+}
 async function transcript(host: ResourceHost, ticketId: string) {
   return (await host.context.sessionController.inspect(workerSessionId(ticketId) as SessionId)).events
 }
@@ -177,8 +197,8 @@ const ROUTES: readonly Route[] = [
     const { host, resource, rest, sessionId, ticketId } = read
     const prompts = host.prompts
     const bound = host.promptVersion(sessionId)
-    const parts = () => Object.fromEntries(Object.entries(builtInParts()).map(([key, part]) => [key, part.text]))
-    const version = rest === 'current' ? bound : rest === 'defaults' && !ticketId ? { revision: 0, config: defaultPrompts(), parts: parts() }
+    const parts = () => Object.fromEntries(Object.entries(builtInParts(prompts.profile)).map(([key, part]) => [key, part.text]))
+    const version = rest === 'current' ? bound : rest === 'defaults' && !ticketId ? { revision: 0, config: defaultPrompts(prompts.profile), parts: parts() }
       : /^\d+$/.test(rest) ? (Number(rest) === 0 && prompts.current().revision === 0 ? prompts.current() : prompts.version(Number(rest))) : undefined
     if (!version || (ticketId && !host.mayRead(sessionId, version.revision))) throw new Error('Unknown or inaccessible prompt version')
     return text({ ...read, resource: rest === 'current' ? `prompts/${version.revision}` : resource }, JSON.stringify(version))
@@ -249,13 +269,20 @@ const ROUTES: readonly Route[] = [
         ({ thread: key, ...context ? { context: true } : {}, ...bound.has(key) ? { bound: true } : {} })
       const threads = [...subscribed.map(thread => marked(thread.key, !!thread.context?.includes(id))),
         ...[...bound].filter(key => !subscribed.some(thread => thread.key === key)).map(key => marked(key, false))]
-      return { ...ticketDetails(ticket, threads, batchOf(host, ticket), !!ticketId), ...retry }
+      // `delivery` at the ticket level is the last host-verified delivery, attributed to the assignment that recorded it;
+      // it is historical and does not replace the latest report/result when a resumed ticket reports something else.
+      const delivered = latestDelivery(ticket)
+      return { ...ticketDetails(ticket, threads, batchOf(host, ticket), !!ticketId), ...retry,
+        ...(delivered ? { delivery: deliveryView(delivered.delivery), delivery_assignment_id: delivered.assignmentId } : {}) }
     }
     if (section === 'assignments' || section === 'inputs') {
       if (part !== undefined) throw new Error('Unknown context resource')
       const size = Math.min(read.limit ?? (section === 'assignments' ? ASSIGNMENTS : INPUTS), 50)
       const { items, next_offset } = section === 'assignments'
-        ? newestPage(ticket.assignments, read.offset, size, item => assignmentLine(ticket, item), resource)
+        ? newestPage(ticket.assignments, read.offset, size, item => {
+            const line = assignmentLine(ticket, item)
+            return item.report?.delivery ? { ...line, delivery: deliveryView(item.report.delivery) } : line
+          }, resource)
         : newestPage(ticket.inputs, read.offset, size, input => inputLine(ticket, input, !!ticketId), resource)
       return { items, next_offset: next_offset ?? null }
     }
@@ -276,10 +303,23 @@ const ROUTES: readonly Route[] = [
     } else if (section === 'report' && part) {
       const report = ticket.assignments.find(item => item.id === part)?.report
       if (!report) throw new Error('Unknown assignment report')
-      body = report.summary
+      // A report carrying a host-verified localgit delivery reads back as structured JSON; GitHub/plain reports stay text.
+      body = report.delivery
+        ? JSON.stringify({ assignment_id: part, state: report.state, summary: report.summary, at: report.at, delivery: deliveryView(report.delivery) })
+        : report.summary
     } else if (part !== undefined) throw new Error('Unknown context resource')
     else if (section === 'assignment') body = ticket.execution?.assignment ?? ''
-    else if (section === 'result') body = latestReport(ticket)?.summary ?? ''
+    else if (section === 'result') {
+      const report = latestReport(ticket)
+      const assignment = ticket.assignments.findLast(item => item.report === report)
+      // state, summary, at and delivery all come from the latest report itself. The result is structured with a delivery
+      // only when that latest report is a host-verified ready delivery; a later progress/blocked/dropped report yields its
+      // plain summary text even though the ticket may still remember an earlier verified delivery (see ticket/<id> top level).
+      body = report?.delivery
+        ? JSON.stringify({ ticket_id: ticket.id, assignment_id: assignment?.id ?? null, state: report.state, summary: report.summary,
+            at: report.at, delivery: deliveryView(report.delivery) })
+        : report?.summary ?? ''
+    }
     else if (section === 'transcript') {
       body = (await transcript(host, id)).flatMap((event, index) => {
         const entry = transcriptEntry(event)
@@ -299,6 +339,10 @@ const ROUTES: readonly Route[] = [
 export async function readResource(host: ResourceHost, resource: string, offset: number, limit: number | undefined, ticketId?: string,
   signal?: AbortSignal) {
   const name = resource.replace(/^event\//, 'trigger/').replace(/^task\//, 'ticket/').replace(/^observation\//, 'decision/')
+  // A legacy GitHub resource call in the localgit profile fails clearly here and never reaches the GitHub API reader.
+  if (!host.capabilities.githubResources && (name === 'github' || name.startsWith('github/'))) {
+    throw new Error('GitHub resources are unavailable in the localgit repository profile; github/... is not offered here')
+  }
   const route = ROUTES.find(([route]) => route.endsWith('/') ? name.startsWith(route) : name === route)
   if (!route) throw new Error('Unknown context resource')
   const sessionId = ticketId ? workerSessionId(ticketId) : host.masterId

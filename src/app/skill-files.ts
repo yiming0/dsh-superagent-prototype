@@ -1,5 +1,6 @@
 /** Loads packaged built-in skill definitions and prompt templates from disk. */
 import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { packagePath } from '../infra/paths.ts'
 /**
  * Reads a packaged text file with normalized Unix line endings.
@@ -27,6 +28,13 @@ export const bundledSkills = { feishu: load('feishu'), github: load('github') }
  * readable diffs; `promptFile` joins lines within each paragraph with spaces while keeping blank-line paragraph breaks.
  */
 export function promptFile(name: string): string {
-  const paragraphs = packaged('prompts', `${name}.md`).text.trim().split(/\n(?:[ \t]*\n)+/)
+  const path = resolve(packagePath('prompts'), `${name}.md`)
+  let text: string
+  try { text = readFileSync(path, 'utf8').replaceAll('\r\n', '\n') }
+  catch (error) {
+    throw (error as NodeJS.ErrnoException).code === 'ENOENT' ? new Error(`Missing packaged file: ${path}`, { cause: error }) : error
+  }
+  if (!text.trim()) throw new Error(`Empty packaged file: ${path}`)
+  const paragraphs = text.trim().split(/\n(?:[ \t]*\n)+/)
   return paragraphs.map(paragraph => paragraph.split('\n').map(line => line.trim()).join(' ')).join('\n')
 }

@@ -13,11 +13,14 @@ import type {} from '@deepseek-ai/dsh-subprocess'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, key, reasonText, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, key, reasonText, type DeliveryReport, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
 import type { Deployment, Machine } from '../deployment.ts'
+import { capabilitiesOf, type ProviderCapabilities, type RepositoryKind } from '../repository.ts'
+import { claimRepositoryKind } from '../localgit.ts'
+import { runAsWorker } from '../infra/environment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
 import type { SetupProblem } from '../setup.ts'
 import { DshExecutor, sourceTrigger, triggerMessage, workerSessionId } from '../executor/dsh.ts'
@@ -41,11 +44,14 @@ import { Setup } from './setup.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
 import { Sessions } from './sessions.ts'
+import { WorkerEvents } from './worker-events.ts'
+import { Approvals } from './approvals.ts'
+import { HardApprovals } from './hard-approvals.ts'
 import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
-import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
+import { executorTools, verifyLocalGitDelivery, type DeliveryVerifier, type ExecutorToolsHost } from './tools/executor.ts'
 
 // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
@@ -65,12 +71,17 @@ export class Runtime extends Service implements SourceHost {
   readonly commands: Commands
   readonly sessions: Sessions
   readonly settings: Settings
+  readonly workerEvents: WorkerEvents
+  readonly approvals: Approvals
+  readonly hardApprovals: HardApprovals
   readonly executor: DshExecutor
   readonly assessor: MasterAssessor
   readonly outbox: Outbox
   readonly engine: Engine
   readonly passes: Passes
   readonly ready: Promise<void>
+  /** The repository provider that owns this Runtime; Source plugins read it through the `SourceHost` service. */
+  readonly repositoryKind: RepositoryKind
   private readonly board = new HealthBoard()
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
   readonly masterId: string
@@ -87,6 +98,8 @@ export class Runtime extends Service implements SourceHost {
   constructor(ctx: Context, readonly machine: Machine, restart: () => void) {
     super(ctx, 'orchestrator')
     const runtime = this
+    this.repositoryKind = machine.repositoryProvider.kind
+    const capabilities: ProviderCapabilities = capabilitiesOf(this.repositoryKind)
     // Lock the state directory before opening the database so another process cannot migrate or write concurrently.
     mkdirSync(machine.stateDir, { recursive: true, mode: 0o700 })
     const compromised = (error: Error) => { this.runtimeHealth.set({ state: 'error', detail: error.message }); this.stopped.abort() }
@@ -96,11 +109,13 @@ export class Runtime extends Service implements SourceHost {
     try {
       const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
+      // Record or verify which repository provider owns this state directory before a fresh database records its main Session.
+      claimRepositoryKind(store, machine.repositoryProvider.kind)
       const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, restart })
       const deployed = () => setup.configured()
         ? environmentOf({ deployment: setup.deployment, sources: this.sources, settings: store.settings() }) : undefined
       const feishu = () => setup.configured() && !!setup.deployment.feishu
-      const prompts = this.prompts = new Prompts(store, () => machine.promptMaxChars.get(), deployed, feishu)
+      const prompts = this.prompts = new Prompts(store, () => machine.promptMaxChars.get(), deployed, feishu, this.repositoryKind)
       const masterId = this.masterId = store.get(KV.runtime.masterId) ?? `orchestrator-${key(machine.stateDir)}`
       store.set(KV.runtime.masterId, masterId)
       const commands = this.commands = new Commands(() => setup.deployment, setup.commandEnvironment, this.lifetime)
@@ -116,19 +131,29 @@ export class Runtime extends Service implements SourceHost {
       const link = (trigger: Trigger, signal?: AbortSignal) => sourceLink(links, trigger, signal)
       const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
       const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, masterId, context: ctx,
+        capabilities,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
+        approvalPolicy: agent => this.hardApprovals.applyPolicy(agent),
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
+      this.workerEvents = new WorkerEvents({ context: ctx, store, localGit: this.repositoryKind === 'localgit' })
+      // Cooperative Local Session Bus approvals: the client exists for every Runtime, but is available (and its tools
+      // registered) only under localgit with an enabled, configured localsession Source.
+      this.approvals = new Approvals({ store, localGit: this.repositoryKind === 'localgit', lifetime: this.lifetime })
+      // Host-enforced approvals: inert unless localgit + an enabled, configured localsession Source + approvalMode 'ask'.
+      this.hardApprovals = new HardApprovals({ context: ctx, store, approvals: this.approvals, localGit: this.repositoryKind === 'localgit', lifetime: this.lifetime })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
-        sourceHost: this, setup, requestPass: () => { this.passes.request() } })
+        sourceHost: this, setup, requestPass: () => { this.passes.request() },
+        refreshApprovals: () => this.hardApprovals.refresh() })
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
         repliedTo: trigger => repliedTo({ store, sources }, trigger) })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
+        capabilities,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
@@ -147,8 +172,11 @@ export class Runtime extends Service implements SourceHost {
           // Notify the ticket's conversations whenever it ends via a pull request.
           const ended = event.type === 'ticket.ended' ? store.tickets.get(event.data.ticketId) : undefined
           if (ended && setup.configured()) {
-            const request = store.triggers.get(ended.origin.triggerId)?.text ?? ''
-            for (const message of pullEndNotices(ended, request, setup.deployment.repository)) outbox.send(message)
+            const deployment = setup.deployment
+            if (deployment.kind === 'github') {
+              const request = store.triggers.get(ended.origin.triggerId)?.text ?? ''
+              for (const message of pullEndNotices(ended, request, deployment.repository)) outbox.send(message)
+            }
           }
         } })
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
@@ -159,8 +187,31 @@ export class Runtime extends Service implements SourceHost {
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
-      this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
-        get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
+      // A localgit deployment has no GitHub context to read, and its ready reports are verified by read-only local Git commands.
+      const deliveryVerifier: DeliveryVerifier | undefined = this.repositoryKind === 'localgit'
+        ? async (ticket, delivery, signal) => {
+            const deployment = setup.deployment
+            if (deployment.kind !== 'localgit') return ['the localgit repository provider is not configured']
+            const run = (argv: string[], callSignal: AbortSignal) => runAsWorker(ctx.subprocess, argv, deployment.stateDir,
+              AbortSignal.any([this.lifetime, callSignal, AbortSignal.timeout(30_000)]))
+            return await verifyLocalGitDelivery({ ticket, delivery, repoPath: deployment.localGit.canonicalPath,
+              baseBranch: deployment.localGit.baseBranch, run }, signal)
+          }
+        : undefined
+      // After a localgit delivery verifies, persist it normalized: lower-case full SHAs and the configured base branch
+      // filled in when the worker omitted base_branch, so resources and result replies can rely on it after a restart.
+      const normalizeDelivery = (delivery: DeliveryReport): DeliveryReport => {
+        const deployment = setup.deployment
+        const baseBranch = delivery.base_branch ?? (deployment.kind === 'localgit' ? deployment.localGit.baseBranch : undefined)
+        return { branch: delivery.branch, commit: delivery.commit.toLowerCase(),
+          ...(baseBranch !== undefined ? { base_branch: baseBranch } : {}),
+          ...(delivery.base_commit !== undefined ? { base_commit: delivery.base_commit.toLowerCase() } : {}) }
+      }
+      this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources, capabilities,
+        get github() { return runtime.repositoryKind === 'github' ? runtime.context({ kind: 'github', health: ['github'] }) : undefined },
+        get approvals() { return runtime.approvals.available() ? runtime.approvals : undefined },
+        ...deliveryVerifier ? { deliveryVerifier } : {},
+        ...this.repositoryKind === 'localgit' ? { normalizeDelivery } : {},
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       this.ready = this.initialize()
@@ -182,7 +233,7 @@ export class Runtime extends Service implements SourceHost {
   get feishuProblem(): SetupProblem | undefined { return this.setup.feishuProblem }
   links(): LinkTarget {
     const resolved = this.setup.configured() ? this.setup.deployment : undefined
-    const links = resolved ? { repository: resolved.repository, ...(resolved.feishu ? { feishu: resolved.feishu } : {}) } : {}
+    const links = resolved ? { ...(resolved.kind === 'github' ? { repository: resolved.repository } : {}), ...(resolved.feishu ? { feishu: resolved.feishu } : {}) } : {}
     return channel => this.sources.link(channel, links)
   }
   ticketEnvironment(ticket: Ticket): Variable[] {
@@ -205,7 +256,11 @@ export class Runtime extends Service implements SourceHost {
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
       return
     }
+    // Under localgit the gate is attached from startup and gated at runtime by approvalMode (off is pass-through); a later
+    // Settings save refreshes it, applying ask to live workers. Non-localgit deployments never attach these listeners.
+    this.hardApprovals.install()
     this.sessions.install()
+    this.workerEvents.install()
     this.executor.install()
     await this.sessions.ensure(this.masterId, this.machine.stateDir, 'dsh-superagent orchestrator', 'orchestrator')
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
@@ -239,6 +294,9 @@ export class Runtime extends Service implements SourceHost {
       await this.executor.shutdown()
       this.executor.dispose()
       this.sessions.dispose()
+      this.workerEvents.dispose()
+      this.approvals.dispose()
+      this.hardApprovals.dispose()
       for (const dispose of this.disposers.reverse()) dispose()
       await this.ctx.sessionPersistence.flush()
     } finally {

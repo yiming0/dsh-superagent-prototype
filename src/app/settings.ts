@@ -71,6 +71,11 @@ export interface SettingsHost {
   readonly setup: Pick<Setup, 'configured' | 'checkAccounts' | 'blockCommands' | 'restart'>
   /** Triggers an immediate pass so work newly allowed by a settings save runs right away. */
   requestPass(): void
+  /**
+   * Optional hook run after a changed block is saved; used to re-evaluate the localgit hard-approval gate (attach its
+   * listeners if newly enabled and re-apply `ask` to live Worker agents) without restarting the Runtime.
+   */
+  refreshApprovals?(): void
 }
 
 /**
@@ -188,6 +193,8 @@ export class Settings {
     const blocked = settings.executor.blockedCommands
     const changed = blocked.join(' ') !== old.executor.blockedCommands.join(' ')
     if (changed) await this.host.setup.blockCommands(blocked)
+    // A source save may enable or configure localsession (busUrl/tokenFile/approvalMode): re-evaluate hard approvals now.
+    this.host.refreshApprovals?.()
     // When restarting, the notice stays pending until after the restart; `setup.restart()` defers until this call returns.
     const delivery = restarting ? 'pending' : await sessions.delivery(`settings:${block}`)
     if (restarting) this.host.setup.restart()

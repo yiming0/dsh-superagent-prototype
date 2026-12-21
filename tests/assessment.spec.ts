@@ -1,19 +1,21 @@
 /** Main-session assessor per-eval state and context loading. */
 import { expect, it, vi } from 'vitest'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { AssessmentSchema, EvalReadSchema, MasterAssessor, type AssessorHost } from '../src/app/assessment.ts'
+import { AssessmentSchema, EvalReadSchema, MasterAssessor, evalReadSchema, type AssessorHost } from '../src/app/assessment.ts'
 import { mainAdmissionPolicy } from '../src/app/context.ts'
 import { Engine, MemoryRepositories, type Executor, type Policy, type Trigger } from '../src/core/index.ts'
 import type { Commands } from '../src/infra/commands.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { testDeployment } from './fixtures/deployment.ts'
+import type { Deployment } from '../src/deployment.ts'
+import { capabilitiesOf } from '../src/repository.ts'
 import { deferred } from './fixtures/async.ts'
 import { githubKind } from '../src/sources/github.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 
 /** Assessor fixture backed by in-memory repositories and fake GitHub Issue and file reads. */
 function setup(strength: 'explicit' | 'inferred' = 'inferred', bodies = Array.from({ length: 5 }, (_, i) => `comment ${i}`),
-  threadContext?: AssessorHost['threadContext']) {
+  threadContext?: AssessorHost['threadContext'], localgit = false) {
   const comments = bodies.map((body, i) => ({ id: i, html_url: `https://github.com/acme/widgets/issues/1#c${i}`,
     user: { login: 'bob' }, created_at: '2026-09-09T00:00:00Z', body }))
   const gate = { issue: undefined as Promise<void> | undefined }
@@ -36,8 +38,12 @@ function setup(strength: 'explicit' | 'inferred' = 'inferred', bodies = Array.fr
   const sources = new SourceRegistry(() => SettingsSchema.parse({}))
   sources.register(githubKind)
   let engine!: Engine
+  const deployment = localgit
+    ? { ...testDeployment(), kind: 'localgit', repository: undefined, github: undefined,
+        localGit: { path: '/srv/local/widgets', canonicalPath: '/srv/local/widgets', baseBranch: 'main', authorName: 'Alice', authorEmail: 'alice@example.com' } } as unknown as Deployment
+    : testDeployment()
   const host: AssessorHost = {
-    get engine() { return engine }, commands, deployment: testDeployment(), settings: () => SettingsSchema.parse({}),
+    get engine() { return engine }, commands, deployment, ...localgit ? { capabilities: capabilitiesOf('localgit') } : {}, settings: () => SettingsSchema.parse({}),
     threadContext: threadContext ?? (trigger => sources.threadContext(trigger)),
     effects: { enqueue: () => {}, handle: () => {} }, paused: () => false, deliver: async () => {}, candidateCard: async candidate => ({ eval_id: candidate.evalId }),
   }
@@ -57,7 +63,7 @@ function setup(strength: 'explicit' | 'inferred' = 'inferred', bodies = Array.fr
   // Per-Eval state retained by the assessor and released when the Eval ends.
   const kept = assessor as unknown as { evals: Map<string, unknown> }
   const size = () => kept.evals.size
-  return { repo, engine, assessor, tools, size, gate }
+  return { repo, engine, assessor, tools, size, gate, commands }
 }
 const issue = (n: number): Trigger => ({ id: `issue-${n}`, source: 'github', threads: [{ source: 'github', id: String(n) }], actor: { source: 'github', id: 'bob' }, human: true,
   at: new Date(Date.UTC(2026, 8, 9, 0, 0, n)).toISOString(), text: `issue ${n}`, url: `https://github.com/acme/widgets/issues/${n}`, meta: { number: n } })
@@ -180,4 +186,27 @@ it('lets the main Session read on from the cursor its loaded window ends with, a
   s2.engine.receive(long); s2.engine.receive({ ...issue(3), threads: issue(1).threads }); s2.engine.evaluateDue()
   const other = await s2.assessor.context('issue-3', signal) as { batch: Record<string, unknown>[] }
   expect(other.batch).toEqual([expect.objectContaining({ trigger_id: 'long', chars: long.text.length, read: 'trigger/long' })])
+})
+
+it('offers no repository file or directory read under localgit, and never reaches the GitHub API for one', async () => {
+  const local = evalReadSchema(capabilitiesOf('localgit'))
+  expect(evalReadSchema(capabilitiesOf('github'))).toBe(EvalReadSchema)
+  for (const resource of ['message', 'root', 'parent', 'thread'] as const) expect(local.safeParse({ trigger_id: 't', resource }).success).toBe(true)
+  expect(local.safeParse({ trigger_id: 't', resource: 'image', image_id: 'm/k' }).success).toBe(true)
+  for (const read of [{ resource: 'file', path: 'src/value.ts' }, { resource: 'directory', path: 'src' }, { resource: 'message', path: 'src/value.ts' }]) {
+    expect(local.safeParse({ trigger_id: 't', ...read }).success).toBe(false)
+  }
+  const s = setup('inferred', undefined, undefined, true)
+  s.engine.receive(issue(1)); s.engine.evaluateDue()
+  await s.assessor.context('issue-1', signal)
+  const api = s.commands.api as unknown as ReturnType<typeof vi.fn>
+  api.mockClear()
+  // Even a caller that bypasses the narrowed schema is refused before any repository reader or GitHub API call.
+  for (const read of [{ resource: 'file', path: 'src/value.ts' }, { resource: 'directory', path: 'src' }]) {
+    await expect(s.assessor.read({} as Agent, EvalReadSchema.parse({ trigger_id: 'issue-1', ...read }), signal))
+      .rejects.toThrow(/localgit/)
+  }
+  expect(api).not.toHaveBeenCalled()
+  // The thread-context reads localgit keeps still work.
+  await expect(s.assessor.read({} as Agent, EvalReadSchema.parse({ trigger_id: 'issue-1', resource: 'root' }), signal)).resolves.toBeDefined()
 })

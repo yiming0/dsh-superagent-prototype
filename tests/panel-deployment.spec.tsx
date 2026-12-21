@@ -150,3 +150,25 @@ it('ends a restart that never stopped answering after half a minute, and reads t
   await advance(2_000)
   expect(reads()).toBe(ended + 1)
 })
+
+it('shows a localgit repository path, base branch and commit author on the Deployment page, never an @undefined account', async () => {
+  const original = server.setup
+  onTestFinished(() => { server.setup = original })
+  server.setup = { ...server.setup, problem: null, accounts: { repository: null, agent: null, feishu: null,
+    provider: { kind: 'localgit', path: 'C:\\local\\widgets', baseBranch: 'trunk', author: { name: 'Alice', email: 'alice@example.com' } } } }
+  const container = document.createElement('div'); document.body.append(container)
+  const root = createRoot(container)
+  onTestFinished(() => { act(() => { root.unmount() }); container.remove() })
+  const form = fakeForm().form
+  await act(async () => { root.render(<PluginConfig t={translator(zh)} view="page" form={form && { state: form.getSnapshot(), mutate: form.mutate }} />) })
+  await settle()
+  const shown = text()
+  for (const fact of ['C:\\local\\widgets', 'trunk', 'Alice <alice@example.com>', zh.deploymentPath, zh.deploymentBaseBranch,
+    zh.deploymentAuthor, zh.deploymentAccountsWhereLocalgit]) expect(shown).toContain(fact)
+  expect(shown).not.toContain('@undefined')
+  expect(shown).not.toContain('@agent-bot')
+  expect(shown).not.toContain('acme/widgets')
+  // The GitHub "derived from Source settings" hint is replaced for localgit by the root-configuration wording.
+  expect(shown).not.toContain(zh.deploymentDerivedHint)
+  expect(zh.deploymentDerivedHintLocalgit).toContain('localgit')
+})

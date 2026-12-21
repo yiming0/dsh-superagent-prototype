@@ -36,6 +36,11 @@ export interface SessionsHost {
   environment(ticket: Ticket): Variable[]
   /** Tools to register on the main Session (`ticket === undefined`) or on `ticket`'s worker Session. */
   tools(agent: Agent, ticket?: Ticket): Tool[]
+  /**
+   * Optional hook applied to a worker agent right after DSH's permission preset, such as setting the localgit hard
+   * approval policy to `ask` for workers whose ticket has a localsession channel. Absent when approvals are off.
+   */
+  approvalPolicy?(agent: Agent): void
 }
 
 /**
@@ -60,6 +65,13 @@ declare module '@deepseek-ai/cordis' {
  */
 const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search',
   'web_fetch', 'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent']
+/**
+ * The DSH tools the router (main) Session keeps. DSH 0.3 exposes `pwsh` instead of `bash` on Windows, and
+ * `tools.restrict()` rejects names the inherited preset does not define, so only the tools its scope actually has
+ * are named. On the 0.2 preset this yields the same list as before (skill, bash, read, read_image, job_output,
+ * job_list, job_kill); a Windows 0.3 preset yields pwsh in place of bash.
+ */
+const MASTER_TOOLS = ['skill', 'bash', 'pwsh', 'read', 'read_image', 'job_output', 'job_list', 'job_kill']
 /** What the main Session is told when it would wait: what it waits for comes to it, and a waiting step holds back the next. */
 const NO_WAIT = 'Reports, follow_up notices, new candidates and a background job\'s end with its output arrive by themselves as messages; '
   + 'end the turn instead of waiting for them.'
@@ -150,6 +162,8 @@ export class Sessions {
     await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model)
     await this.decorate(result.agent)
     ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
+    // After the preset (danger-full-access sets approval "never"), a hard-approval deployment switches qualifying workers to "ask".
+    this.host.approvalPolicy?.(result.agent)
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
     return result.agent
   }
@@ -260,7 +274,8 @@ export class Sessions {
     const register = this.registerTool(agent, binding)
     for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
     if (master) {
-      binding.disposers.push(agent.ctx.tools.restrict({ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }),
+      const parent = scopeParentOf(agent)
+      binding.disposers.push(agent.ctx.tools.restrict({ allow: MASTER_TOOLS.filter(name => agent.ctx.tools.get(name, parent)) }),
         agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))))
     } else {
       // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.

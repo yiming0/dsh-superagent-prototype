@@ -1,6 +1,6 @@
 /** Formats background notices and steering relays delivered to the main Session via the effect queue. */
 import { randomUUID } from 'node:crypto'
-import { followupOwners, key, liveTicket, type DomainEvent, type Ticket, type WorkerReport } from '../core/index.ts'
+import { followupOwners, key, liveTicket, type DeliveryReport, type DomainEvent, type Ticket, type WorkerReport } from '../core/index.ts'
 import { triggerMessage } from '../executor/dsh.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import { repliedTo } from './links.ts'
@@ -12,6 +12,23 @@ import { ticketCard } from './cards.ts'
  * `Effects` (a newer notice with the same `name` overwrites an unsent waiting one, rather than permanently deduplicating future notices).
  */
 export type Notice = readonly [name: string, value: Record<string, unknown>, summary: string]
+/**
+ * Structured view of a host-verified localgit delivery for relays and resources: the ticket branch, the full commit SHA
+ * and its 7-character short SHA, the base branch and base commit when recorded (null when not), and `verified: true`
+ * (only host-verified deliveries are ever stored on a report).
+ */
+export function deliveryView(delivery: DeliveryReport) {
+  return { branch: delivery.branch, commit: delivery.commit, short_commit: delivery.commit.slice(0, 7),
+    base_branch: delivery.base_branch ?? null, base_commit: delivery.base_commit ?? null, verified: true as const }
+}
+/**
+ * The deterministic host footer of a localgit result reply: the ticket branch, a 7-character short SHA and the base
+ * branch the delivery is not yet merged into. The host appends it to every result reply for a ticket with a verified
+ * delivery, whatever text the main Session wrote.
+ */
+export function deliveryFooter(delivery: DeliveryReport): string {
+  return `Local delivery: branch ${delivery.branch}, commit ${delivery.commit.slice(0, 7)} (not yet merged into ${delivery.base_branch ?? 'the base branch'}).`
+}
 /** Builds a notice for a saved prompt configuration revision, coalescing under `'prompts'`. */
 export const promptsNotice = (revision: number): Notice =>
   ['prompts', { prompt_config_saved: revision, effect: 'next-request', read: `prompts/${revision}` }, `Prompt configuration saved (revision ${revision})`]
@@ -105,11 +122,11 @@ export function followupRelay(message: { trigger_id: string },
     note: FOLLOWUP_NOTE }) }
 }
 /** Formats a worker report relay for the main Session (truncating summaries over 600 characters behind `ticket/<id>/result`); `replyTo` names the human question trigger it answers. */
-export function resultRelay(ticket: Ticket, state: string, text: string, replyTo?: string): Relay {
+export function resultRelay(ticket: Ticket, state: string, text: string, replyTo?: string, delivery?: DeliveryReport): Relay {
   const id = key('worker-result', ticket.id, ticket.updatedAt, text)
   const summary = text.length > 600 ? { summary: text.slice(0, 600), chars: text.length } : { summary: text }
   const report = { kind: 'worker_report', ticket: brief(ticket), trigger_id: ticket.origin.triggerId, state, ...replyTo ? { answer_to: replyTo } : {},
-    ...summary, read: `ticket/${ticket.id}/result` }
+    ...summary, read: `ticket/${ticket.id}/result`, ...delivery ? { delivery: deliveryView(delivery) } : {} }
   return { id: `report:${id}`, text: JSON.stringify(report) }
 }
 /**
@@ -118,12 +135,12 @@ export function resultRelay(ticket: Ticket, state: string, text: string, replyTo
  * routine `progress` reports without `answers` stay internal.
  * @returns The steering `Relay`, or `undefined` when the report is not relayed to the main Session.
  */
-export function reportRelay(ticket: Ticket, report: Pick<WorkerReport, 'state' | 'summary' | 'question' | 'answers'>): Relay | undefined {
+export function reportRelay(ticket: Ticket, report: Pick<WorkerReport, 'state' | 'summary' | 'question' | 'answers' | 'delivery'>): Relay | undefined {
   const asked = report.question ? ticket.attention : undefined
   if (asked) {
     return { id: `attention:${ticket.id}:${asked.id}`,
       text: JSON.stringify({ kind: 'worker_attention', ticket: brief(ticket), state: report.state, read: `ticket/${ticket.id}/result` }) }
   }
   if (report.state === 'progress' && !report.answers) return undefined
-  return resultRelay(ticket, report.state, report.summary, report.answers)
+  return resultRelay(ticket, report.state, report.summary, report.answers, report.delivery)
 }

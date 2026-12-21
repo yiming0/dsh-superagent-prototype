@@ -1,0 +1,28 @@
+{
+  "name": "local-session-bus",
+  "version": "0.6.0",
+  "private": true,
+  "description": "Local Session Bus (schema v3; S5 ops + S4 WS control + S4 file inbox + S7 approval notifications): a standalone loopback-only process with SQLite (WAL), REST messages and dead letters, worker-event REST + SSE streaming, a persistent human approval queue with WebSocket approval notifications and `busctl approvals watch`, WebSocket wakes plus authenticated WS control requests (send_message, approval_response, cancel_approval), bearer principals, a minimal credential guard, Prometheus metrics, online backup/verify/restore tooling, and a file inbox/outbox adapter (bin/bus-inbox.mjs: in/done/failed/out spool).",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "bin": {
+    "local-session-bus": "./bin/bus.mjs",
+    "busctl": "./bin/busctl.mjs",
+    "bus-backup": "./bin/bus-backup.mjs",
+    "bus-inbox": "./bin/bus-inbox.mjs"
+  },
+  "scripts": {
+    "start": "node bin/bus.mjs",
+    "build": "node scripts/build.mjs",
+    "test": "node --test --test-reporter=spec test/cli.test.mjs test/http.test.mjs test/ws.test.mjs test/v2.test.mjs test/sse.test.mjs test/approvals.test.mjs test/clients.test.mjs test/metrics.test.mjs test/backup.test.mjs test/ws-control.test.mjs test/inbox.test.mjs test/approval-notifications.test.mjs",
+    "test:inbox": "node --test --test-reporter=spec test/inbox.test.mjs",
+    "check": "node scripts/build.mjs && node --test --test-reporter=spec test/cli.test.mjs test/http.test.mjs test/ws.test.mjs test/v2.test.mjs test/sse.test.mjs test/approvals.test.mjs test/clients.test.mjs test/metrics.test.mjs test/backup.test.mjs test/ws-control.test.mjs test/inbox.test.mjs test/approval-notifications.test.mjs"
+  },
+  "dependencies": {
+    "ws": "8.18.3"
+  },
+  "packageManager": "pnpm@11.7.0"
+}

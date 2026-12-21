@@ -4,9 +4,8 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
 import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type RouteParams } from './api.ts'
-import { sourceSkills } from './context.ts'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
-import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
+import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, builtInSkillNames, defaultPrompts, savePrompts, type Prompts }
   from './prompts.ts'
 import { policyVersion } from '../policy.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
@@ -27,13 +26,16 @@ import { settingsView } from './views/settings.ts'
 import { sourcesStatus, type SetupState } from './views/sources.ts'
 import { decisionList, search, threadDetail, threadList } from './views/threads.ts'
 import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
+import { CONVERSATION_APPROVAL_NOTE_MAX_CHARS, CONVERSATION_COMMAND_MAX_CHARS, CONVERSATION_ID, CONVERSATION_MAX_LIMIT,
+  ConversationError, decideConversationApproval, listConversationApprovals, readConversationMessages,
+  sendConversationCommand } from './conversation.ts'
 
 export interface HttpHost {
   readonly store: Store
   /** Feishu message links resolved since startup, used by search to match AppLink URLs. */
   readonly sourceLinks: Pick<TextCache, 'entries'>
   readonly sources: SourceRegistry
-  readonly prompts: Pick<Prompts, 'current' | 'version' | 'history' | 'preview' | 'save' | 'defaultChanged'>
+  readonly prompts: Pick<Prompts, 'current' | 'version' | 'history' | 'preview' | 'save' | 'defaultChanged' | 'profile'>
   readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery'>
   readonly settings: Pick<Settings, 'view' | 'save' | 'pause' | 'sync' | 'refreshLabels'>
   readonly engine: EngineForPeople
@@ -85,6 +87,7 @@ function failure(error: unknown): [number, Record<string, unknown>] {
   }
   if (error instanceof SetupError) return [400, { error: error.message, setup: error.problem }]
   if (error instanceof RouteError) return [error.status, { error: error.message }]
+  if (error instanceof ConversationError) return [error.status, { error: error.message, code: error.code }]
   if (error instanceof UserError) return [error.missing ? 404 : 400, { error: error.message, code: error.code, values: error.values }]
   if (error instanceof SettingsConflict || error instanceof PromptConflict) return [409, { error: error.message }]
   return [500, { error: error instanceof Error ? error.message : String(error) }]
@@ -96,9 +99,18 @@ function machineView({ stateDir, promptMaxChars, admissionContextMaxPages, admis
 }
 function setupView(runtime: HttpHost) {
   const resolved = runtime.configured() ? runtime.deployment : undefined
+  const feishu = resolved?.feishu ? { appId: resolved.feishu.appId, brand: resolved.feishu.brand, botId: resolved.feishu.botId, name: resolved.feishu.name } : null
+  // `repository` and `agent` keep their GitHub meanings (null under localgit); `provider` is the discriminated view the
+  // panel renders: a GitHub repository/account or a localgit path/base branch/author, never an `@undefined`.
+  const provider = !resolved ? null : resolved.kind === 'github'
+    ? { kind: 'github' as const, repository: resolved.repository, agent: resolved.github.login }
+    : { kind: 'localgit' as const, path: resolved.localGit.path, baseBranch: resolved.localGit.baseBranch,
+        author: { name: resolved.localGit.authorName, email: resolved.localGit.authorEmail } }
   return {
     machine: machineView(runtime.machine), problem: runtime.setupProblem ?? null, feishuProblem: runtime.feishuProblem ?? null,
-    accounts: resolved ? { repository: resolved.repository, agent: resolved.github.login, feishu: resolved.feishu ? { appId: resolved.feishu.appId, brand: resolved.feishu.brand, botId: resolved.feishu.botId, name: resolved.feishu.name } : null } : null,
+    accounts: resolved ? resolved.kind === 'github'
+      ? { repository: resolved.repository, agent: resolved.github.login, feishu, provider }
+      : { repository: null, agent: null, feishu, provider } : null,
   }
 }
 /** Build the `/orchestrator/api/state` response consumed by the management panel and `scripts/dsh-superagent status` (`docs/006-deployment.md`). */
@@ -120,13 +132,14 @@ function ticketPage(runtime: HttpHost, id: string) {
 }
 export type TicketPageView = ReturnType<typeof ticketPage>
 function promptsView(runtime: HttpHost, revision: number | undefined, offset: number) {
+  const profile = runtime.prompts.profile
   const current = runtime.prompts.current()
   const shown = revision === undefined || revision === current.revision ? current : runtime.prompts.version(revision)
   // Each built-in part with the key of its text, which an override records as its base, and for the overrides shown whose
   // built-in text changed since, the text they were edited from when known.
-  const parts = Object.entries(builtInParts()).map(([key, part]) => ({ key, ...part, base: builtInBase(part.text) }))
-  return { masterId: runtime.masterId, current: shown, defaults: defaultPrompts(), sections: TEAM_SECTIONS, skillName: SKILL_NAME.source,
-    builtin: Object.keys(sourceSkills), skillPrefix: SKILL_PREFIX, parts, defaultChanged: runtime.prompts.defaultChanged(shown.config),
+  const parts = Object.entries(builtInParts(profile)).map(([key, part]) => ({ key, ...part, base: builtInBase(part.text) }))
+  return { masterId: runtime.masterId, current: shown, defaults: defaultPrompts(profile), sections: TEAM_SECTIONS, skillName: SKILL_NAME.source,
+    builtin: builtInSkillNames(profile), skillPrefix: SKILL_PREFIX, parts, defaultChanged: runtime.prompts.defaultChanged(shown.config),
     ...runtime.sessions.status(), ...runtime.prompts.history(offset) }
 }
 export type PromptsView = ReturnType<typeof promptsView>
@@ -147,6 +160,28 @@ const PromptsQuery = z.object({ revision: count.optional(), offset: count.defaul
 const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-9-]*$/)])
 const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor']), SourceBlock])
 const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
+const ConversationMessagesQuery = z.object({
+  conversation: z.string().regex(CONVERSATION_ID, 'Invalid conversation id'),
+  after_seq: z.coerce.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  limit: z.coerce.number().int().min(1).max(CONVERSATION_MAX_LIMIT).optional(),
+}).strict()
+const ConversationCommandBody = z.object({
+  conversation: z.string().regex(CONVERSATION_ID, 'Invalid conversation id'),
+  text: z.string().trim().min(1, 'Command text is required').max(CONVERSATION_COMMAND_MAX_CHARS, 'Command text is too long'),
+}).strict()
+const ConversationApprovalId = z.string().regex(CONVERSATION_ID, 'Invalid approval id')
+const ConversationDecisionBody = z.object({
+  decision: z.enum(['approved', 'rejected']),
+  note: z.string().max(CONVERSATION_APPROVAL_NOTE_MAX_CHARS, 'Note is too long').optional(),
+}).strict()
+/** Parses one Conversation request parameter with zod; failures become readable 400 errors instead of a settings message. */
+function conversationInput<S extends z.ZodType>(schema: S, value: unknown, label: string): z.infer<S> {
+  const parsed = schema.safeParse(value)
+  if (parsed.success) return parsed.data
+  const issue = parsed.error.issues[0]
+  const path = issue?.path.join('.') || label
+  throw new ConversationError(400, 'invalid_request', `Invalid ${label}: ${path}${issue?.message ? ` (${issue.message})` : ''}`)
+}
 
 function routes(runtime: HttpHost): Routes {
   const { store } = runtime
@@ -210,6 +245,13 @@ function routes(runtime: HttpHost): Routes {
       return savePrompts(runtime, request.config, request.baseRevision, 'panel')
     },
     'POST prompts/preview': async input => runtime.prompts.preview(await promptBody(input)),
+    'GET localsession/messages': ({ query }) => readConversationMessages(store.settings(),
+      conversationInput(ConversationMessagesQuery, query, 'message query')),
+    'POST localsession/messages': async ({ body }) => sendConversationCommand(store.settings(),
+      conversationInput(ConversationCommandBody, await body(), 'command')),
+    'GET localsession/approvals': () => listConversationApprovals(store.settings()),
+    'POST localsession/approvals/:id/decide': async ({ params, body }) => decideConversationApproval(store.settings(),
+      conversationInput(ConversationApprovalId, params.id, 'approval id'), conversationInput(ConversationDecisionBody, await body(), 'approval decision')),
   }
 }
 function decoded(segment: string): string {

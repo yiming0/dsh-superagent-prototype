@@ -20,7 +20,7 @@ Both presets run with `danger-full-access` as the operator's OS user and read me
 
 ## Prerequisites
 
-- Node.js 22.19+ or 24+, pnpm, git 2.32+, Python 3.8+ and tmux
+- Node.js 22.19+ or 24+, pnpm, git 2.32+; Python 3.8+ and tmux are needed by the POSIX service script on Linux/macOS; on native Windows use PowerShell 7 (`pwsh`), which runs `executor.prepare` commands
 - GitHub CLI (`gh`) 2.48 or later. Source CLI fields must point to `gh` or `lark-cli` wrappers; the host relies on their subcommands and output formats.
 - A repository on github.com; GitHub Enterprise Server is not supported. To create a checkout per Ticket, keep a local clone from which the prepare command can add worktrees. Install `git-lfs` if that repository uses Git LFS.
 - A model provider configured for DeepSeek Harness. dsh-superagent uses the profile's default model unless the Eval or Execution settings name another.
@@ -110,6 +110,18 @@ scripts/dsh-superagent status
 
 `status` prints process ids, health and setup problems. For a different profile or port, use `--profile` and `--url`, or set `DSH_SUPERAGENT_PROFILE` and `DSH_SUPERAGENT_URL`.
 
+### Native Windows
+
+Native Windows is supported for the plugin, the Worker shims, and `executor.prepare`: paths may be `C:\...` or POSIX `/...`, and prepare commands run through `pwsh -NoLogo -NoProfile -NonInteractive -Command` (write them with `$env:DSH_SUPERAGENT_...` syntax, as shown in the localgit provider notes). The POSIX Python/tmux controller above is not used on Windows. Use either:
+
+```powershell
+./scripts/dsh-superagent.ps1 start -Profile superagent
+./scripts/dsh-superagent.ps1 status -Profile superagent -Url http://127.0.0.1:3082
+./scripts/dsh-superagent.ps1 stop -Profile superagent
+```
+
+or run `scripts/dsh-superagent.cmd start`, or start DSH directly (`dsh --profile superagent`). The PowerShell launcher is a lightweight background/PID/log wrapper: it does not provide tmux sessions or the POSIX controller's full exit-code/health-check semantics. On Windows, `pnpm check` is the verification gate; the POSIX service-script tests are skipped there explicitly.
+
 `status`, `start` and `restart` exit with one of four codes:
 
 | Code | Meaning |
@@ -155,6 +167,16 @@ Setup must succeed before polling or work starts. Overview lists missing require
 
    List personal CLIs, such as one signed in to your own account, as blocked commands.
 4. **Prompts.** Set the team sections: the GitHub disclosure line, review bots, the commit author and the auto-merge condition.
+
+### Local Session Bus conversation tab
+
+The localsession Source powers the **Conversation** (会话) tab. Its `busUrl` must stay a loopback `http://127.0.0.1:<port>` or `http://localhost:<port>` URL; the host reads and writes the Bus on the panel's behalf, so the browser never calls the Bus directly or receives a token.
+
+- `tokenFile` is an absolute path to the Bus **agent** token as plain text. It is used to read messages for the Conversation tab and remains the Source's token for Triggers and replies.
+- `operatorTokenFile` is an absolute path to the Bus **human principal** token as plain text, or empty. The Conversation tab uses it only to send a command (`POST /v1/messages`, `kind: "command"`, `payload: {text}`) and to list or decide pending approvals (`GET /v1/approvals?status=pending`, `POST /v1/approvals/{id}/decide`). With the local-first setup it is `.artifacts/local-first/secrets/alice.token`.
+- The token content is read on the host when a panel request needs it and is never returned to the browser, saved in settings, or written to logs. Only the file path is stored in the Source settings.
+- When `operatorTokenFile` is empty, reading messages still works. Sending a command or approving an approval reports that the operator token file is not configured; fixing the field in **Settings → Sources → Local Session** applies to the next panel action.
+- Configured conversations from the Source's `conversations` list are the ones the Conversation tab offers. The panel's management routes (`GET /orchestrator/api/localsession/messages`, `POST /orchestrator/api/localsession/messages`, `GET /orchestrator/api/localsession/approvals`, `POST /orchestrator/api/localsession/approvals/<id>/decide`) keep the same-origin checks and validate their parameters; Bus errors come back as readable 4xx/5xx messages without credentials.
 
 ### Management API
 

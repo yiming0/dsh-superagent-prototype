@@ -5,6 +5,7 @@
 import type { PromptVersion } from './app/prompts.ts'
 import type { SettingsVersion } from './app/store.ts'
 import type { SettingsSave } from './policy.ts'
+import type { RepositoryKind } from './repository.ts'
 import type { Retry } from './sources/github.ts'
 
 /** Key of a KV record whose value has type `V`; a plain string represents an untyped key. */
@@ -29,8 +30,11 @@ export const KV = {
   prompts: { revision: record<number>('prompt-revision'), version: family<PromptVersion, [revision: number]>('prompt-version:'),
     /** The built-in text of a prompt part an override was edited from, by its `base`, which shows what an upgrade changed. */
     builtIn: family<string, [base: string]>('prompt-built-in:') },
-  /** Runtime: the main Session's ID. */
-  runtime: { masterId: record<string>('master-id') },
+  /**
+   * Runtime: the main Session's ID, and the repository provider kind that owns this state directory.
+   * The kind is recorded before `masterId` on a fresh database so a GitHub database is never taken over by localgit.
+   */
+  runtime: { masterId: record<string>('master-id'), repositoryKind: record<RepositoryKind>('repository-kind') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
@@ -55,4 +59,9 @@ export const KV = {
   feishu: { chats: record<Record<string, boolean>>('feishu-chats'), history: family<string, [chat: string]>('feishu-history:'),
     topics: family<Record<string, string>, [chat: string]>('feishu-history-threads:'),
     seen: family<string[], [thread: string]>('thread-seen:'), initialized: family<boolean, [thread: string]>('thread-initialized:') },
+  /**
+   * Local Session Bus Source: per-conversation read cursor, the `seq` of the last Bus message whose handling finished
+   * (received, duplicate, filtered or ignored). A failed read or receive leaves it at the last successful message.
+   */
+  localsession: { cursor: family<number, [conversation: string]>('localsession-cursor:') },
 }

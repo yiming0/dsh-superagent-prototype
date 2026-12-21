@@ -1,0 +1,38 @@
+name: ci
+
+# Verified on Windows (Node 26, pnpm 11.7.0). A Linux/macOS job is intentionally not
+# added yet: the 17+1 POSIX-only tests skipped on Windows have not been re-run on a
+# POSIX runner after the Windows portability and S1–S7 work; add a POSIX matrix job
+# once that platform is re-validated and the POSIX-only tests pass there.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.7.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.12.1'
+          cache: pnpm
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            local-session-bus/pnpm-lock.yaml
+      - name: Install root dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Root typecheck, tests and build
+        run: pnpm check
+      - name: Install Local Session Bus dependencies
+        run: pnpm --dir local-session-bus install --frozen-lockfile
+      - name: Local Session Bus build and tests
+        run: pnpm --dir local-session-bus check

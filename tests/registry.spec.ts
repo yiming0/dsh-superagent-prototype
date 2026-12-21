@@ -11,7 +11,7 @@ import { sourceContextOf, type SourceContextDeps } from '../src/app/source-conte
 import { feishuChannel, feishuTrigger, feishuTriggerId } from '../src/sources/feishu-trigger.ts'
 import { testDeployment } from './fixtures/deployment.ts'
 import { feishuKind } from '../src/sources/feishu.ts'
-import { githubKind } from '../src/sources/github.ts'
+import { apply as applyGithub, githubKind } from '../src/sources/github.ts'
 
 const probe: SourceKind<{ interval: number }> = {
   kind: 'probe', title: { zh: '探针', en: 'Probe' }, description: { zh: '', en: '' }, health: [],
@@ -20,6 +20,18 @@ const probe: SourceKind<{ interval: number }> = {
 }
 
 describe('Source registry', () => {
+  it('registers no GitHub Source kind and starts no watcher under the localgit repository provider', () => {
+    const local = { orchestrator: { repositoryKind: 'localgit', sources: { register: vi.fn() } }, effect: vi.fn() }
+    applyGithub(local as never)
+    expect(local.orchestrator.sources.register).not.toHaveBeenCalled()
+    expect(local.effect).not.toHaveBeenCalled()
+    // ctx.effect runs its callback on registration; the watcher's callback is not run here.
+    const github = { orchestrator: { repositoryKind: 'github', sources: { register: vi.fn() } },
+      effect: vi.fn((run: () => unknown) => { try { const dispose = run(); return typeof dispose === 'function' ? dispose : () => {} } catch { return () => {} } }) }
+    applyGithub(github as never)
+    expect(github.effect).toHaveBeenCalledTimes(2)
+    expect(github.orchestrator.sources.register).toHaveBeenCalledWith(githubKind)
+  })
   it('lists every installed kind with defaults, in id order, followed by stored instances whose kind is not installed', () => {
     const settings = SettingsSchema.parse({ sources: { probe: { enabled: false, config: { interval: 9 } }, retired: { enabled: true, config: { x: 1 } } } })
     const sources = new SourceRegistry(() => settings)

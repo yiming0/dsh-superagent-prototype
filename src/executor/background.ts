@@ -13,11 +13,20 @@ interface Jobs {
   kill(id: string, caller: string, reason?: string): unknown
   readonly events: { subscribe(filter: { owner: string }, listener: (event: { type: string }) => void): () => void }
 }
-/** What the Executor uses of DSH's subagents: joining a worker's subagents that work, its subagents, and releasing them. */
+/** A row of DSH 0.3's `subagents.listDescendants`: a `child` row names a Session; a `diagnostic` row does not. */
+interface DescendantRow { kind: string; id: string }
+/**
+ * What the Executor uses of DSH's subagents: joining a worker's subagents that work, its subagents, and releasing them.
+ * DSH 0.2 has waitForChildren/listChildren/drainChildren; DSH 0.3 renamed them to waitForTreeWork/listDescendants/drainDescendants.
+ * The profile allows either runtime, so both shapes are accepted.
+ */
 interface Subagents {
-  waitForChildren(parent: Agent): Promise<boolean>
-  listChildren(parentSessionId: string): Promise<readonly { id: string }[]>
-  drainChildren(parent: Agent, childIds: readonly string[]): Promise<void>
+  waitForChildren?(parent: Agent): Promise<boolean>
+  waitForTreeWork?(root: Agent): Promise<boolean>
+  listChildren?(parentSessionId: string): Promise<readonly { id: string }[]>
+  listDescendants?(rootSessionId: string, signal?: AbortSignal): Promise<readonly DescendantRow[]>
+  drainChildren?(parent: Agent, childIds: readonly string[]): Promise<void>
+  drainDescendants?(parents: readonly Agent[]): Promise<void>
 }
 /** How long a stop waits for a killed job to end, collecting its end so the worker is not woken to hear of it. */
 const KILL_WAIT_MS = 10_000
@@ -49,7 +58,9 @@ const joins = new WeakMap<Agent, Promise<boolean>>()
 function childrenEnd(subagents: Subagents, agent: Agent): Promise<boolean> {
   let join = joins.get(agent)
   if (!join) {
-    join = subagents.waitForChildren(agent).finally(() => { joins.delete(agent) })
+    join = (subagents.waitForChildren ? subagents.waitForChildren(agent)
+      : subagents.waitForTreeWork ? subagents.waitForTreeWork(agent) : Promise.resolve(false))
+      .finally(() => { joins.delete(agent) })
     joins.set(agent, join)
   }
   return join
@@ -136,15 +147,20 @@ export async function collectJob(ctx: Context, sessionId: string, job: { id: str
 /**
  * Release the worker's live subagents, for a bounded time. DSH delivers each one's end to the worker before the release
  * returns, which wakes it, so the worker's turn is cancelled after, keeping its inbox when `keepInbox`, and the stop ends
- * with that turn. Its Session still admits subagents.
+ * with that turn. DSH 0.2's drainChildren leaves the Session admitting subagents; DSH 0.3's drainDescendants closes
+ * admission for this live root until the Agent is disposed.
  */
 export async function stopSubagents(ctx: Context, agent: Agent, keepInbox = false): Promise<void> {
   const subagents = subagentsOf(ctx)
   if (!subagents) return
-  // The catalog lists every subagent the Session had; one that ended has no agent.
-  const live = (await subagents.listChildren(agent.id)).map(child => child.id).filter(id => ctx.agents.get(id as SessionId))
+  // The catalog lists every subagent the Session had; one that ended has no agent. DSH 0.3 also reports diagnostics, which name no Session.
+  const ids = subagents.listChildren ? (await subagents.listChildren(agent.id)).map(child => child.id)
+    : subagents.listDescendants ? (await subagents.listDescendants(agent.id)).filter(row => row.kind === 'child').map(row => row.id) : []
+  const live = ids.filter(id => ctx.agents.get(id as SessionId))
   if (!live.length) return
-  try { await until(subagents.drainChildren(agent, live), undefined, DRAIN_LIMIT_MS) }
+  const drain = subagents.drainChildren ? subagents.drainChildren(agent, live)
+    : subagents.drainDescendants ? subagents.drainDescendants([agent]) : Promise.resolve()
+  try { await until(drain, undefined, DRAIN_LIMIT_MS) }
   finally {
     if (agent.status !== 'idle') cancelled.add(agent)
     agent.cancel({ kind: 'user' }, { keepInbox })
@@ -161,5 +177,5 @@ export async function stopBackground(ctx: Context, sessionId: string, reason: st
   await killJobs(ctx, sessionId, reason).catch((error: unknown) => { failures.push(error) })
   const agent = ctx.agents.get(sessionId as SessionId)
   if (agent) await stopSubagents(ctx, agent, keepInbox).catch((error: unknown) => { failures.push(error) })
-  if (failures.length) throw new AggregateError(failures, `Stopping the background work of ${sessionId} failed`)
+  if (failures.length) throw new AggregateError(failures, `Stopping the background work of ${sessionId} failed: ${failures.map(error => error instanceof Error ? error.message : String(error)).join('; ')}`)
 }

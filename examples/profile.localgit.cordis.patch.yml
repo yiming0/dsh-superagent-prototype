@@ -1,0 +1,26 @@
+# Example profile for the S1 no-GitHub flow: an ordinary local Git repository, no GitHub Source, and the Local Session Bus Source.
+# Copy to $DSH_HOME/profiles/<profile>/cordis.patch.yml and replace every <placeholder>; use a fresh stateDir for a localgit profile.
+- id: webserver
+  config:
+    host: 127.0.0.1
+    port: 3082
+- id: dsh-superagent
+  config:
+    stateDir: <absolute path of a fresh state directory, for example /home/me/.dsh/state/superagent-localgit>
+    # repositoryProvider is deployment-level profile configuration; localgit needs an existing ordinary (non-bare)
+    # local Git repository root with NO remotes, an existing base branch, and an explicit worker commit identity.
+    repositoryProvider:
+      kind: localgit
+      path: <absolute path of the local Git repository root, for example /home/me/code/widgets>
+      baseBranch: <existing local branch, for example main>
+      authorName: <worker commit author name, for example Widgets Agent>
+      authorEmail: <worker commit author email, for example agent@example.invalid>
+# The S1 localgit profile has no GitHub Source: keep the bundled GitHub row disabled.
+- id: dsh-superagent-github
+  disabled: true
+# Enable the Local Session Bus Source. Its busUrl, tokenFile and conversations are Source settings, saved separately
+# (for example through the management panel or Settings API); do not put them or the Bus token in this profile file.
+# Start the Bus separately (see local-session-bus/README.md); the tokenFile is an absolute path whose plain text is
+# the Bus agent token, readable only by this OS user.
+- id: dsh-superagent-localsession
+  disabled: false

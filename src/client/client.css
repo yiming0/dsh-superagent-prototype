@@ -380,3 +380,35 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-admission-slot { display: inline-flex; flex: none; width: 16px; }
 .dt-info-warn { color: var(--dsw-alias-state-warn-primary); }
 .dt-field-segmented { max-width: 240px; }
+/* Conversation tab: configured conversations beside their approvals, messages and command composer. */
+.dt-conversation { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 24px; align-items: start; }
+.dt-conversation-empty { align-items: flex-start; }
+.dt-conversation-list { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.dt-conversation-list-title { margin: 0; font-size: 13px; line-height: 20px; font-weight: 600; color: var(--dsw-alias-label-secondary); }
+.dt-conversation-list ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.dt-conversation-pick { width: 100%; min-height: 32px; padding: 6px 10px; border: 0; border-radius: 8px; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 14px; line-height: 20px; text-align: left; cursor: pointer; overflow-wrap: anywhere; }
+.dt-conversation-pick:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.dt-conversation-pick[aria-current='true'] { background: var(--dsw-alias-bg-module-platform); color: var(--dsw-alias-label-primary); font-weight: 500; }
+.dt-conversation-pick:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: -2px; }
+.dt-conversation-main { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.dt-conversation-head { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.dt-conversation-title { margin: 0; min-width: 0; font-size: 16px; line-height: 24px; font-weight: 600; overflow-wrap: anywhere; }
+.dt-conversation-messages { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.dt-conversation-message { gap: 8px; }
+.dt-conversation-seq { font-variant-numeric: tabular-nums; color: var(--dsw-alias-label-caption); }
+.dt-conversation-time { color: var(--dsw-alias-label-caption); }
+.dt-conversation-composer { gap: 8px; }
+.dt-conversation-composer .dt-actions { justify-content: flex-end; }
+.dt-conversation-approvals { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.dt-conversation-approval { gap: 8px; }
+.dt-conversation-approval-summary { white-space: normal; overflow-wrap: anywhere; font-weight: 500; }
+.dt-conversation-note { width: 100%; }
+.dt-conversation-note input { font-size: 13px; }
+.dt-conversation-action { padding-top: 8px; }
+.dt-conversation-action summary { cursor: pointer; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-secondary); }
+.dt-conversation-action .dt-pre { margin-top: 8px; }
+@container (max-width: 640px) {
+  .dt-conversation { grid-template-columns: 1fr; gap: 16px; }
+  .dt-conversation-list ul { flex-direction: row; flex-wrap: wrap; }
+  .dt-conversation-pick { width: auto; }
+}

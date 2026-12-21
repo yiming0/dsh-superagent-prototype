@@ -2,6 +2,7 @@
 import type { ChannelRef, ReceiveResult, OutboundMessage, Thread, ThreadFact, ThreadRef, Ticket, Trigger } from '../core/index.ts'
 import type { Commands } from '../infra/commands.ts'
 import type { Deployment } from '../deployment.ts'
+import type { RepositoryKind } from '../repository.ts'
 import type { SourceRegistry } from './registry.ts'
 import type { SetupProblem } from '../setup.ts'
 import type { Family, Key } from '../kv.ts'
@@ -22,6 +23,11 @@ export function health(state: Health['state'], code: HealthCode, values: Record<
 }
 export interface SourceHost {
   readonly sources: SourceRegistry
+  /**
+   * The repository provider that owns this state directory; providers other than `github` have no GitHub Source.
+   * Runtime always sets it; a hand-built legacy Source fixture without it is treated as GitHub by the plugin guard.
+   */
+  readonly repositoryKind?: RepositoryKind
   /** Returns the context for one Source kind; its `report` writes only the health entries declared by the kind. */
   context(kind: { kind: string; health: readonly string[] }): SourceContext
 }

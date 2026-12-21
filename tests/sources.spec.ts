@@ -22,6 +22,7 @@ import { SetupError, type SetupProblem } from '../src/setup.ts'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { program } from './fixtures/program.ts'
 
 const MEMBER = 'ou_alice'
 function host(overrides: Partial<SourceContextDeps> = {}) {
@@ -1044,20 +1045,33 @@ describe('feishu event consumer', () => {
    * and `flaky` exits after its first ready. It records each run and the PID of the latest.
    */
   function cli(mode: 'never' | 'warn' | 'ready' | 'flaky' | 'events' | 'late'): string {
-    const path = join(dir, 'lark-bot')
-    writeFileSync(path, `#!/bin/sh
-  [ "$1" = event ] || { echo '{"ok":true,"data":{}}'; exit 0; }
-  n=$(cat '${dir}/runs' 2>/dev/null || echo 0); n=$((n + 1)); echo $n > '${dir}/runs'; echo $$ > '${dir}/pid'
-  case ${mode} in
-    never) exec sleep 60 ;;
-    warn) echo '[event] ready' >&2; echo 'WARN the connection was reset' >&2; exec sleep 60 ;;
-    ready) echo '[event] ready' >&2; exec sleep 60 ;;
-    flaky) echo '[event] ready' >&2; [ "$n" -gt 1 ] && exec sleep 60; exit 1 ;;
-    events) echo '[event] ready' >&2; cat '${dir}/events'; touch '${dir}/printed'; exec sleep 60 ;;
-    late) echo '[event] ready' >&2; sleep 1; cat '${dir}/events'; touch '${dir}/printed'; exec sleep 60 ;;
-  esac
-  `, { mode: 0o755 })
-    return path
+    return program(join(dir, 'lark-bot'), `
+const fs = require('node:fs')
+const path = require('node:path')
+const root = ${JSON.stringify(dir)}
+const mode = ${JSON.stringify(mode)}
+const args = process.argv.slice(2)
+if (args[0] !== 'event') { console.log('{"ok":true,"data":{}}'); process.exit(0) }
+let n = 0
+try { n = Number(fs.readFileSync(path.join(root, 'runs'), 'utf8')) || 0 } catch {}
+n++
+fs.writeFileSync(path.join(root, 'runs'), String(n))
+fs.writeFileSync(path.join(root, 'pid'), String(process.pid))
+const stay = () => setInterval(() => {}, 60000)
+const output = () => {
+  process.stdout.write(fs.readFileSync(path.join(root, 'events'), 'utf8'))
+  fs.writeFileSync(path.join(root, 'printed'), '')
+}
+if (mode === 'never') { stay(); process.exitCode = 0 }
+else if (mode === 'warn') { process.stderr.write('[event] ready\\nWARN the connection was reset\\n'); stay() }
+else if (mode === 'ready') { process.stderr.write('[event] ready\\n'); stay() }
+else if (mode === 'flaky') {
+  process.stderr.write('[event] ready\\n')
+  if (n > 1) stay()
+  else process.exit(1)
+} else if (mode === 'events') { process.stderr.write('[event] ready\\n'); output(); stay() }
+else if (mode === 'late') { process.stderr.write('[event] ready\\n'); setTimeout(() => { output(); stay() }, 1000) }
+`)
   }
   const runs = () => existsSync(join(dir, 'runs')) ? Number(readFileSync(join(dir, 'runs'), 'utf8')) : 0
   const alive = (pid: number) => { try { process.kill(pid, 0); return true } catch { return false } }

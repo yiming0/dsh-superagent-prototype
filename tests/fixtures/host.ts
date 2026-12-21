@@ -3,7 +3,8 @@
  * allowed member Alice (`ou_alice`), listened chat `oc_team`, and `auto` eval mode. Stop it with `stop()`.
  */
 import { Context } from '@deepseek-ai/cordis'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { vi, type Mock } from 'vitest'
@@ -15,8 +16,10 @@ import { feishuKind, feishuTrigger } from '../../src/sources/feishu.ts'
 import { githubKind } from '../../src/sources/github.ts'
 import { Commands } from '../../src/infra/commands.ts'
 import { credentialHelper, workerGitConfig } from '../../src/infra/environment.ts'
+import { SHELL, terminateProcess, WINDOWS } from '../../src/infra/platform.ts'
 import type { Trigger } from '../../src/core/index.ts'
 import { testMachine } from './deployment.ts'
+import { gitEnv } from './git.ts'
 
 export const MEMBER = 'ou_alice'
 export const CHAT = 'oc_team'
@@ -28,7 +31,7 @@ export function feishu(id: string, text: string, overrides: Record<string, unkno
     mentions: [{ id: 'ou_bot' }], ...overrides }, 'ou_bot', 'cli_bot')!
 }
 
-type RegisteredTool = { name: string; execute: (args: unknown, execution: { signal: AbortSignal }) => Promise<unknown> }
+type RegisteredTool = { name: string; parameters?: unknown; execute: (args: unknown, execution: { signal: AbortSignal }) => Promise<unknown> }
 type FakeAgent = {
   id: string; status: string; inbox: { nextTurn: UserMessage[]; nextStep: UserMessage[] }
   cancel: Mock; inject: Mock<(message: UserMessage) => void>; steer: Mock<(message: UserMessage) => void>; followup: Mock<(message: UserMessage) => void>
@@ -131,17 +134,48 @@ export function subagentRuntime(agents: Map<string, FakeAgent>) {
   return { service, settle, spawn, live: (id: string) => !!children.get(id)?.live }
 }
 
-/** @param seed - writes to the database before the Runtime opens it, such as records an earlier version stored. */
-export async function startRuntime(seed?: (store: Store) => void) {
-  const directory = mkdtempSync(join(tmpdir(), 'orchestrator-host-'))
-  const AGENT = join(directory, 'agent-gh'), BOT = join(directory, 'lark-bot')
+/** Extra wiring for a Runtime host: the default is the GitHub/Feishu simulated host. */
+export interface RuntimeOptions {
+  /** Run the Runtime under the localgit repository provider (no GitHub Source, prompts/localgit, four localgit variables). */
+  localGit?: boolean
+  /** A real ordinary local Git repository to configure the localgit provider with; runs subprocesses for real (see `realGit`). */
+  repoPath?: string
+  /** Execute subprocesses (git probes, prepare, delivery verification) for real through Node instead of the canned answers table. */
+  realGit?: boolean
+  /** Configure the optional Feishu bot (default true); an E2E localgit host leaves it out. */
+  feishu?: boolean
+  /** Seed the Local Session Bus Source and its Policy allow-list. */
+  localsession?: { config: unknown; allowed?: { id: string; name?: string }[]; enabled?: boolean }
+  /** Save this `executor.prepare` command in the host settings. */
+  prepare?: string
+  /** Reuse an existing state directory (for a Runtime restart); the host then leaves it in place on stop. */
+  stateDir?: string
+  baseBranch?: string
+  authorName?: string
+  authorEmail?: string
+}
+const cleanEnvironment = (env: Record<string, string | undefined>): Record<string, string> =>
+  Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined))
+/**
+ * @param seed - writes to the database before the Runtime opens it, such as records an earlier version stored.
+ * @param options - see {@link RuntimeOptions}; without them this is the simulated GitHub/Feishu host.
+ */
+export async function startRuntime(seed?: (store: Store) => void, options: RuntimeOptions = {}) {
+  const directory = options.stateDir ?? mkdtempSync(join(tmpdir(), 'orchestrator-host-'))
+  const ownsDirectory = options.stateDir === undefined
+  mkdirSync(directory, { recursive: true })
+  const localGit = options.localGit === true || options.repoPath !== undefined
+  const realGit = options.realGit === true || options.repoPath !== undefined
+  const useFeishu = options.feishu !== false
+  const AGENT = join(directory, WINDOWS ? 'agent-gh.exe' : 'agent-gh'), BOT = join(directory, WINDOWS ? 'lark-bot.exe' : 'lark-bot')
   const repository = { default_branch: 'master', permissions: { push: true } }
   vi.spyOn(Commands.prototype, 'gh').mockImplementation(async args => args[1] === 'user' ? { login: 'agent-bot' } : repository)
   vi.spyOn(Commands.prototype, 'lark').mockResolvedValue({ users: [{ member_id: MEMBER, name: 'Alice' }], has_more: false })
   vi.spyOn(Commands.prototype, 'git').mockResolvedValue('')
   vi.spyOn(Commands.prototype, 'run').mockResolvedValue('{"ok":true,"data":{}}')
   const scoped = 'git config -z --show-scope --get-regexp ^(credential\\..*|http\\..*extraheader)$'
-  const answers: Record<string, string> = {
+  /** Answers of the fake subprocess, by argv; an Error makes the command fail with its message as stderr. */
+  const answers: Record<string, string | Error> = {
     [`${AGENT} api user`]: '{"login":"agent-bot","id":7}',
     [`${AGENT} api repos/acme/widgets --jq {name: .full_name, push: .permissions.push}`]: '{"name":"acme/widgets","push":true}\n',
     [`${BOT} auth status`]: JSON.stringify({ appId: 'cli_bot', brand: 'feishu', identities: { bot: { status: 'ready' } } }),
@@ -150,15 +184,55 @@ export async function startRuntime(seed?: (store: Store) => void) {
     ['git config -z --show-origin --get-all credential.https://github.com.helper']: `file:${workerGitConfig(directory)}\0${credentialHelper(AGENT)}\0`,
     [scoped]: `global\0credential.helper\n\0global\0credential.https://github.com.helper\n${credentialHelper(AGENT)}\0`,
   }
+  // The simulated localgit provider resolves through read-only git probes instead of any GitHub CLI; a real-git host runs them.
+  if (localGit && !realGit) {
+    const canonical = realpathSync.native(directory), gitDir = join(directory, '.git')
+    mkdirSync(gitDir, { recursive: true })
+    Object.assign(answers, {
+      'git --version': 'git version 2.0.0\n',
+      [`git -C ${canonical} rev-parse --is-inside-work-tree`]: 'true\n',
+      [`git -C ${canonical} rev-parse --is-bare-repository`]: 'false\n',
+      [`git -C ${canonical} rev-parse --show-toplevel`]: `${canonical}\n`,
+      [`git -C ${canonical} config --get-regexp ^remote\\..*\\.(url|pushurl)$`]: '',
+      [`git -C ${canonical} check-ref-format --branch main`]: '',
+      [`git -C ${canonical} rev-parse --verify --quiet refs/heads/main^{commit}`]: '',
+      [`git -C ${canonical} rev-parse --absolute-git-dir`]: `${gitDir}\n`,
+      'git config --get user.name': 'Alice\n',
+      'git config --get user.email': 'alice@example.com\n',
+    })
+  }
   /** A prepare command (`sh -c`) waits for this while it is set. */
   const hooks: { prepare?: Promise<void> } = {}
-  const subprocess = { spawn: vi.fn((spec: { argv: readonly string[] }) => {
+  const outputReader = (text: () => string) => ({ readFrom: (offset = 0) => { const value = text(); return { text: value.slice(offset), nextOffset: value.length, lossy: false } } })
+  /**
+   * The real subprocess path of the E2E host: run `spec.argv` with Node, merging the caller's explicit environment onto
+   * the test process environment (minus git location variables), as DSH's subprocess provider merges it onto its base.
+   */
+  const spawnReal = (spec: { argv: readonly string[]; cwd: string; env?: Record<string, string | undefined>; signal?: AbortSignal }) => {
+    const env = cleanEnvironment({ ...gitEnv(), ...spec.env })
+    const child = spawn(spec.argv[0]!, spec.argv.slice(1), { cwd: spec.cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = '', stderr = ''
+    child.stdout!.setEncoding('utf8'); child.stderr!.setEncoding('utf8')
+    child.stdout!.on('data', (chunk: string) => { stdout += chunk })
+    child.stderr!.on('data', (chunk: string) => { stderr += chunk })
+    const abort = (): void => { terminateProcess(child) }
+    if (spec.signal?.aborted) abort()
+    else spec.signal?.addEventListener('abort', abort, { once: true })
+    const done = new Promise<{ exitCode: number | null; signal: NodeJS.Signals | null }>(resolve => {
+      child.once('error', error => { stderr += error.message; resolve({ exitCode: null, signal: null }) })
+      child.once('close', (exitCode, signal) => { spec.signal?.removeEventListener('abort', abort); resolve({ exitCode, signal }) })
+    })
+    return { done, collected: { stdout: outputReader(() => stdout), stderr: outputReader(() => stderr) }, terminate: abort }
+  }
+  const subprocess = { spawn: vi.fn((spec: { argv: readonly string[]; cwd?: string; env?: Record<string, string | undefined>; signal?: AbortSignal }) => {
+    if (realGit) return spawnReal({ ...spec, cwd: spec.cwd ?? directory })
     const argv = [...spec.argv]
     while (argv[0] === 'env' || /^[A-Z_]+=/.test(argv[0] ?? '')) argv.shift()
-    const reader = (text: string) => ({ readFrom: () => ({ text, nextOffset: text.length, lossy: false }) })
-    const exited = { exitCode: 0, signal: null }
-    const done = argv[0] === 'sh' && hooks.prepare ? hooks.prepare.then(() => exited) : Promise.resolve(exited)
-    return { done, collected: { stdout: reader(answers[argv.join(' ')] ?? ''), stderr: reader('') } }
+    const fixed = (text: string) => outputReader(() => text)
+    const answer = answers[argv.join(' ')] ?? ''
+    const exited = { exitCode: answer instanceof Error ? 1 : 0, signal: null }
+    const done = argv[0] === SHELL && hooks.prepare ? hooks.prepare.then(() => exited) : Promise.resolve(exited)
+    return { done, collected: { stdout: fixed(answer instanceof Error ? '' : answer), stderr: fixed(answer instanceof Error ? answer.message : '') } }
   }) }
   const agents = new Map<string, FakeAgent>()
   /** Each Session's next step, which takes the messages that wait for one. */
@@ -238,24 +312,43 @@ export async function startRuntime(seed?: (store: Store) => void) {
   const webServer = { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }
   const jobs = jobRegistry(id => agents.get(id))
   const subagents = subagentRuntime(agents)
+  // A fake DSH approval seam for hard-approval integration tests: policy switches are recorded, requests start unavailable.
+  // Existing tests run with localsession approvalMode 'off', so nothing calls it.
+  const approval: { setPolicy: Mock; request: Mock; overrideOf: Mock } = {
+    setPolicy: vi.fn(), request: vi.fn(async () => 'unavailable' as const), overrideOf: vi.fn(() => undefined) }
   const services = { agents, llm: { resolveCallConfig: vi.fn(async (value: unknown) => value) }, sessionController: controller,
     sessionPersistence: persistence, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer,
-    jobs: jobs.service, subagents: subagents.service }
+    jobs: jobs.service, subagents: subagents.service, approval }
   const ctx = new Context()
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   for (const cli of [AGENT, BOT]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })
   const seeded = new Store(join(directory, 'orchestrator.sqlite'))
-  const sources = { github: { enabled: true, config: { repository: 'acme/widgets', cli: AGENT } }, feishu: { enabled: true, config: { cli: BOT } } }
+  const feishuSource = useFeishu ? { feishu: { enabled: true, config: { cli: BOT } } } : {}
+  const localsessionSource = options.localsession
+    ? { localsession: { enabled: options.localsession.enabled ?? true, config: options.localsession.config } } : {}
+  const sources = localGit ? { ...feishuSource, ...localsessionSource }
+    : { github: { enabled: true, config: { repository: 'acme/widgets', cli: AGENT } }, ...feishuSource, ...localsessionSource }
   seeded.saveSettings(SettingsSchema.parse({ ...seeded.settings(), sources }))
   seed?.(seeded)
   seeded.close()
-  const runtime = new Runtime(ctx, testMachine({ stateDir: directory }), vi.fn())
+  const repositoryProvider = localGit
+    ? { kind: 'localgit' as const, path: options.repoPath ?? directory, baseBranch: options.baseBranch ?? 'main',
+        authorName: options.authorName ?? 'Alice', authorEmail: options.authorEmail ?? 'alice@example.com' }
+    : undefined
+  const runtime = new Runtime(ctx, testMachine({ stateDir: directory, ...repositoryProvider ? { repositoryProvider } : {} }), vi.fn())
   await runtime.ready
-  runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
+  if (useFeishu) runtime.sources.register(feishuKind)
+  if (!localGit) runtime.sources.register(githubKind)
   const settings = runtime.store.settings()
+  const policySources = {
+    ...(localGit ? {} : { github: { allowed: [{ id: 'alice' }] } }),
+    ...(useFeishu ? { feishu: { allowed: [{ id: MEMBER, name: 'Alice' }], syncChat: CHAT } } : {}),
+    ...(options.localsession ? { localsession: { allowed: options.localsession.allowed ?? [] } } : {}),
+  }
   runtime.store.saveSettings({ ...settings, eval: { ...settings.eval, mode: 'auto' },
-    policy: { ...settings.policy, sources: { feishu: { allowed: [{ id: MEMBER, name: 'Alice' }], syncChat: CHAT }, github: { allowed: [{ id: 'alice' }] } } },
-    sources: { ...sources, feishu: { enabled: true, config: { cli: BOT, chats: [{ chatId: CHAT, listen: 'all' }], directMessages: true } } } })
+    policy: { ...settings.policy, sources: policySources },
+    executor: { ...settings.executor, ...(options.prepare !== undefined ? { prepare: options.prepare } : {}) },
+    sources: { ...sources, ...(useFeishu ? { feishu: { enabled: true, config: { cli: BOT, chats: [{ chatId: CHAT, listen: 'all' }], directMessages: true } } } : {}) } })
   deliveries.mockClear()
 
   /** Parsed JSON payloads delivered to `sessionId`. */
@@ -288,12 +381,12 @@ export async function startRuntime(seed?: (store: Store) => void) {
     await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
     return { status, body: JSON.parse(text) as Record<string, unknown> }
   }
-  async function stop() { await runtime.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) }
+  async function stop() { await runtime.stop(); vi.restoreAllMocks(); if (ownsDirectory) rmSync(directory, { recursive: true, force: true }) }
   /** The Session's model takes its next step, which takes the messages steered in since its last. */
   const step = (sessionId: string) => { steps.get(sessionId)!() }
   /** A step of the worker claims what waits for it, and is cut off before the Session took it. */
   const claim = (sessionId: string) => { claims.get(sessionId)!() }
-  return { runtime, ctx, directory, agents, tools, deliveries, relays, candidates, runTool, route, acceptedTicket, api, controller, subprocess, hooks, resolveDefault, stop,
+  return { runtime, ctx, directory, answers, localGit, realGit, approval, agents, tools, deliveries, relays, candidates, runTool, route, acceptedTicket, api, controller, subprocess, hooks, resolveDefault, stop,
     jobs, subagents, step, claim }
 }
 export type Host = Awaited<ReturnType<typeof startRuntime>>

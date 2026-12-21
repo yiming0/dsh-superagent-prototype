@@ -75,3 +75,40 @@ it('gives up a release of subagents that does not end within 10 seconds, and can
   } finally { vi.useRealTimers() }
   expect(agent.cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: false })
 })
+
+/** A DSH 0.3 context: its subagents service has only waitForTreeWork, listDescendants and drainDescendants. */
+function setup03(listDescendants: () => Promise<readonly { kind: string; id: string }[]> = async () => []) {
+  const jobs = jobRegistry()
+  const agent = { id: 'worker-t1', status: 'idle', whenIdle: async () => {}, inbox: { nextTurn: [], nextStep: [] }, cancel: vi.fn() } as unknown as
+    Agent & { status: string; cancel: ReturnType<typeof vi.fn> }
+  const agents = new Map<string, unknown>([['worker-t1', agent], ['child-1', { id: 'child-1' }]])
+  const subagents = {
+    waitForTreeWork: vi.fn(async () => false),
+    listDescendants: vi.fn(async () => listDescendants()),
+    drainDescendants: vi.fn(async () => {}),
+  }
+  const services: Record<string, unknown> = { jobs: jobs.service, subagents }
+  const ctx = { get: (name: string) => services[name], agents: { get: (id: string) => agents.get(id) } } as unknown as Context
+  return { ctx, agent, jobs, subagents }
+}
+
+it('joins a DSH 0.3 worker tree through waitForTreeWork when waitForChildren is gone', async () => {
+  const { ctx, agent, subagents } = setup03()
+  expect(await untilQuiet(ctx, agent, new AbortController().signal)).toBe(true)
+  expect(subagents.waitForTreeWork).toHaveBeenCalledWith(agent)
+})
+
+it('stops DSH 0.3 subagent descendants through listDescendants and drainDescendants', async () => {
+  const { ctx, agent, subagents } = setup03(async () => [{ kind: 'child', id: 'child-1' }, { kind: 'diagnostic', id: 'gone-1' }])
+  await stopSubagents(ctx, agent)
+  expect(subagents.listDescendants).toHaveBeenCalledWith('worker-t1')
+  expect(subagents.drainDescendants).toHaveBeenCalledWith([agent])
+  expect(agent.cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: false })
+})
+
+it('does not drain DSH 0.3 descendants when the catalog has no live child', async () => {
+  const { ctx, agent, subagents } = setup03(async () => [{ kind: 'diagnostic', id: 'gone-1' }])
+  await stopSubagents(ctx, agent)
+  expect(subagents.drainDescendants).not.toHaveBeenCalled()
+  expect(agent.cancel).not.toHaveBeenCalled()
+})

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { Store } from '../src/app/store.ts'
-import { Prompts, builtInBase, composePrompt, defaultPrompts, policySection, promptParts, type PromptConfig } from '../src/app/prompts.ts'
+import { Prompts, builtInBase, builtInParts, builtInSkillNames, composePrompt, composeSkill, defaultPrompts, policySection, promptParts, type PromptConfig } from '../src/app/prompts.ts'
 import { USER_ERRORS, UserError } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
 import { SettingsSchema, policyVersion } from '../src/policy.ts'
@@ -242,6 +242,79 @@ describe('overrides of built-in parts', () => {
     withStore(store => {
       expect(promptsOf(store).compose(defaultPrompts(), 'worker')).toContain('an empty value means that part is not configured here). '
         + `The prepare command of a ticket directory reads the same variables:\n${ENVIRONMENT_LINE}`)
+    })
+  })
+})
+
+describe('localgit prompt profile', () => {
+  it('composes the localgit package without GitHub skills or GitHub wording, keeping the Feishu skill with lark-cli notes', () => {
+    withStore(store => {
+      const local = new Prompts(store, () => 100000, () => [], () => true, 'localgit')
+      const current = local.current(), config = current.config
+      expect(current).toMatchObject({ revision: 0, source: 'defaults', profile: 'localgit' })
+      expect(config).toEqual(defaultPrompts('localgit'))
+      expect(config).not.toEqual(defaultPrompts())
+      const orchestrator = local.compose(config, 'orchestrator', []), worker = local.compose(config, 'worker', [])
+      expect(orchestrator).toContain(promptFile('localgit/orchestrator'))
+      expect(orchestrator).toContain(promptFile('localgit/dispatch'))
+      expect(worker).toContain(promptFile('localgit/worker'))
+      for (const text of [orchestrator, worker, config.communication, config.scope, config.delivery]) {
+        expect(text).not.toMatch(/github|\bgh\b|\bPR\b|pull request/i)
+      }
+      // The built-in parts are the localgit ones; the GitHub skill is not a part a localgit team can override.
+      expect(Object.keys(builtInParts('localgit'))).not.toContain('skill/github')
+      expect(Object.keys(builtInParts('github'))).toContain('skill/github')
+      expect(builtInParts('localgit')['runtime/worker']!.text).toBe(promptFile('localgit/worker'))
+      expect(builtInParts('localgit')['runtime/shared']!.text).toBe(promptFile('localgit/shared'))
+      expect(builtInSkillNames('localgit')).toEqual(['feishu'])
+      expect(builtInSkillNames('github')).toEqual(['feishu', 'github'])
+      // Feishu still registers under localgit, with lark-cli notes and no gh/issue-or-PR instructions.
+      expect(local.skills(config).map(([name]) => name)).toEqual(['feishu'])
+      const feishu = composeSkill(config, 'feishu', 'localgit')
+      expect(feishu).toContain('lark-cli')
+      expect(feishu).not.toMatch(/\bgh\b|pull request|issue or PR/i)
+      expect(feishu).toContain('when referring to it in a reply or report')
+      const preview = local.preview(config)
+      expect(Object.keys(preview.skills)).toEqual(['feishu'])
+      expect(preview.worker).not.toMatch(/github|\bgh\b|\bPR\b|pull request/i)
+      // The GitHub profile on the same store keeps its historical files, texts and skills.
+      const github = promptsOf(store)
+      expect(github.current().revision).toBe(0)
+      expect(github.current().config).toEqual(defaultPrompts())
+      expect(github.skills(github.current().config).map(([name]) => name)).toEqual(['feishu', 'github'])
+      expect(github.compose(defaultPrompts(), 'worker')).toContain(workerPrompt)
+    })
+  })
+  it('isolates localgit prompt revisions, versions and built-in base records from the GitHub keys', () => {
+    withStore(store => {
+      const local = new Prompts(store, () => 100000, () => [], () => false, 'localgit')
+      const github = new Prompts(store, () => 100000, () => [], () => false)
+      expect(local.skills(local.current().config).map(([name]) => name)).toEqual([])
+      const saved = local.save({ ...defaultPrompts('localgit'), scope: 'Local scope.' }, 0, 'panel')
+      expect(saved).toMatchObject({ revision: 1, profile: 'localgit', config: { scope: 'Local scope.' } })
+      expect(store.get(KV.prompts.revision)).toBeUndefined()
+      expect(store.get(`${KV.prompts.revision}:localgit`)).toBe(1)
+      expect(store.get(KV.prompts.version(1))).toBeUndefined()
+      expect(github.current()).toMatchObject({ revision: 0, config: defaultPrompts() })
+      expect(github.history().revisions.map(version => version.revision)).toEqual([0])
+      expect(local.version(1).config.scope).toBe('Local scope.')
+      expect(local.history().revisions.map(version => version.revision)).toEqual([1, 0])
+      // GitHub overrides of a part localgit does not have stay GitHub's; localgit refuses skill/github as an unknown part.
+      const config = { ...defaultPrompts('localgit'), overrides: { 'runtime/shared': { text: 'Ours.', base: 'earlier' } } }
+      expect(() => local.validate({ ...defaultPrompts('localgit'), overrides: { 'skill/github': { text: 'GitHub notes.' } } }))
+        .toThrow(new UserError('unknownPromptPart', { part: 'skill/github' }))
+      expect(local.defaultChanged(config)).toEqual([{ part: 'runtime/shared', base: 'earlier' }])
+      store.set(KV.prompts.builtIn('earlier'), 'GitHub earlier text.')
+      expect(local.defaultChanged(config)).toEqual([{ part: 'runtime/shared', base: 'earlier' }])
+      store.set(`${KV.prompts.builtIn.prefix}localgit:earlier`, 'Earlier local text.')
+      expect(local.defaultChanged(config)).toEqual([{ part: 'runtime/shared', base: 'earlier', previous: 'Earlier local text.' }])
+      // A saved localgit override keeps its built-in text only under the localgit built-in base key.
+      local.save(config, 1, 'panel')
+      const own = { ...defaultPrompts('localgit'), overrides: { 'runtime/dispatch': { text: '## dispatch\nOurs.' } } }
+      const version = local.save(own, local.current().revision, 'panel')
+      const recorded = version.config.overrides!['runtime/dispatch']!.base!
+      expect(store.get(`${KV.prompts.builtIn.prefix}localgit:${recorded}`)).toBe(builtInParts('localgit')['runtime/dispatch']!.text)
+      expect(store.get(KV.prompts.builtIn(recorded))).toBeUndefined()
     })
   })
 })

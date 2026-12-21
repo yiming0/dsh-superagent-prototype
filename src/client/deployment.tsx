@@ -45,6 +45,7 @@ export function DeploymentPage({ setup, form, accounts: showAccounts }: { setup:
       return { revision: revision + 1, restarting: false }
     } })
   const accounts = setup.accounts
+  const provider = accounts?.provider
   // Remote browsers (`memory` mode) are read-only; `unavailable` indicates `dsh-superagent` is still starting.
   const readOnlyHint = !form ? t('deploymentNoForms') : snapshot?.mode === 'memory' ? t('deploymentReadOnly')
     : snapshot?.status === 'loading' ? t('loading') : snapshot?.status === 'unavailable' ? t('deploymentUnavailable')
@@ -55,16 +56,21 @@ export function DeploymentPage({ setup, form, accounts: showAccounts }: { setup:
   </Field>
   const feishu = accounts?.feishu ? accounts.feishu.name || accounts.feishu.botId
     : setup.feishuProblem ? setupText(t, setup.feishuProblem) : t('deploymentFeishuNone')
+  const localgit = provider?.kind === 'localgit' ? provider : undefined
+  const accountRows: [string, string][] = localgit
+    ? [[t('deploymentPath'), localgit.path], [t('deploymentBaseBranch'), localgit.baseBranch],
+        [t('deploymentAuthor'), `${localgit.author.name} <${localgit.author.email}>`], [t('deploymentFeishu'), feishu]]
+    : [[t('deploymentRepository'), accounts?.repository ?? '—'],
+        [t('deploymentAgent'), accounts?.agent ? `@${accounts.agent}` : '—'], [t('deploymentFeishu'), feishu]]
   return <form className="dt-form" onSubmit={event => { void draft.submit(event) }}>
     <Fields disabled={draft.busy}>
       <Hint>{t('deploymentIntro')}</Hint>
       {setup.problem && <div className="dt-row-buttons">
         <p className="dt-error" role="status"><SetupMessage problem={setup.problem} lead /></p><CheckSetupButton />
       </div>}
-      {showAccounts && <Section title={t('deploymentDerived')} hint={t('deploymentDerivedHint')}>
-        <KeyValues rows={[[t('deploymentRepository'), accounts?.repository ?? '—'],
-          [t('deploymentAgent'), accounts ? `@${accounts.agent}` : '—'], [t('deploymentFeishu'), feishu]]} />
-        <Hint>{t('deploymentAccountsWhere')}</Hint>
+      {showAccounts && <Section title={t('deploymentDerived')} hint={t(localgit ? 'deploymentDerivedHintLocalgit' : 'deploymentDerivedHint')}>
+        <KeyValues rows={accountRows} />
+        <Hint>{t(localgit ? 'deploymentAccountsWhereLocalgit' : 'deploymentAccountsWhere')}</Hint>
       </Section>}
       <Section title={t('deploymentMachine')}>
         {readOnlyHint && <Hint>{readOnlyHint}</Hint>}

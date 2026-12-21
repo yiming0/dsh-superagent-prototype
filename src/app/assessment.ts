@@ -7,6 +7,7 @@ import { AdmissionDirectionSchema, RuleAssessmentSchema, assessmentOutcome, dire
 import { checkedImText } from '../infra/text.ts'
 import type { Commands } from '../infra/commands.ts'
 import type { Deployment } from '../deployment.ts'
+import { capabilitiesOf, type ProviderCapabilities } from '../repository.ts'
 import { admissionContext } from '../sources/admission-context.ts'
 import { readRepositoryPath } from '../sources/github-read.ts'
 import type { TriggerContext } from '../sources/kind.ts'
@@ -51,6 +52,8 @@ export interface AssessorHost {
   readonly engine: Pick<EngineForMainSession, 'candidate' | 'candidateDelivered' | 'decide'>
   readonly commands: Commands
   readonly deployment: Deployment
+  /** What the active repository provider exposes; defaults to the deployment's own provider. */
+  readonly capabilities?: ProviderCapabilities
   /** Durable effect queue through which candidate assessments are delivered. */
   readonly effects: Pick<Effects, 'enqueue' | 'handle'>
   settings(): Settings
@@ -80,6 +83,25 @@ export const EvalReadSchema = z.object({
 })
 /** Validated arguments for `MasterAssessor.read`. */
 export type EvalRead = z.infer<typeof EvalReadSchema>
+/**
+ * The `orchestrator_eval_read` schema of a provider: GitHub keeps file/directory repository reads; a provider without
+ * repository reads (localgit) neither offers nor accepts them, so `file`, `directory` and `path` are absent from its schema.
+ */
+export function evalReadSchema(capabilities: ProviderCapabilities) {
+  if (capabilities.evalRepositoryReads) return EvalReadSchema
+  return z.object({
+    trigger_id: z.string().min(1).describe('Original candidate ID returned by orchestrator_eval; every reference is scoped to this trigger.'),
+    resource: z.enum(['message', 'root', 'parent', 'thread', 'image']),
+    message_id: z.string().optional().describe('Only for message: omit for the trigger, or the id of a window message or stub.'),
+    cursor: z.string().optional().describe('Only for thread: omit on the first page, then the next_cursor of the window or the cursor of next_read. Never a thread or message ID.'),
+    image_id: z.string().optional().describe('Only for image: an image id the window or a read lists.'),
+    offset: z.number().int().min(0).default(0).describe('Text pagination: copy next_offset; keep the other arguments unchanged. Images use 0.'),
+  }).strict().superRefine((read, ctx) => {
+    if (read.message_id !== undefined && read.resource !== 'message') ctx.addIssue({ code: 'custom', message: 'message_id is only for message; use returned image_id for images.' })
+    if (read.cursor !== undefined && read.resource !== 'thread') ctx.addIssue({ code: 'custom', message: 'cursor is only for thread. First page: {resource:"thread"}.' })
+    if ((read.resource === 'image') !== (read.image_id !== undefined)) ctx.addIssue({ code: 'custom', message: 'Images require image_id from a returned read reference. Read the thread or root first to discover their images.' })
+  })
+}
 
 /**
  * Implements the `Engine` `Assessor` port for proactive candidate evaluation in the main Session.
@@ -90,6 +112,8 @@ export class MasterAssessor implements Assessor {
   /** Per-evaluation read caches and thread contexts, keyed by `evalId`. */
   private readonly evals = new Map<string, EvalReads>()
   private readonly controller = new AbortController()
+  /** Whether this deployment may read repository files and directories through eval_read; localgit never does. */
+  private get capabilities(): ProviderCapabilities { return this.host.capabilities ?? capabilitiesOf(this.host.deployment.kind) }
   /** Registers the handler that relays each Eval's candidate card, which a link lookup may delay for seconds. */
   constructor(private readonly host: AssessorHost) {
     // Start the evaluation deadline only after the main Session receives the candidate card, so a busy Session does not consume evaluation time.
@@ -223,6 +247,10 @@ export class MasterAssessor implements Assessor {
    * `orchestrator_eval_read`; `agent` is the main Session, which receives images as attachments.
    */
   async read(agent: Agent, read: EvalRead, signal: AbortSignal) {
+      // localgit has no repository reader: fail before any GitHub API call and never fall through to readRepositoryPath.
+      if (read.resource === 'file' || read.resource === 'directory' || read.path !== undefined) {
+        if (!this.capabilities.evalRepositoryReads) throw new Error('Repository file and directory reads are unavailable in the localgit repository profile; orchestrator_eval_read keeps message, root, parent, thread and image reads only')
+      }
       const { candidate, trigger } = this.evalFor(read.trigger_id)
       await this.seed(candidate.evalId, trigger, signal)
       const { cache } = this.reads(candidate.evalId, trigger)
